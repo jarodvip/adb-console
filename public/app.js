@@ -83,10 +83,38 @@
     procTotal: null,
     procSort: { key: 'cpu', dir: -1 },
     pendingTab: null,
+    alertsMuted: new Map(),
+    alertNotified: new Map(),
   };
 
   const HIST_MAX = 90;
   const RECENT_KEY = 'adbmon.recentHosts';
+  const ALERT_MUTE_KEY = 'adbmon.alertMuted';
+
+  function loadAlertMutes() {
+    const map = new Map();
+    try {
+      const raw = JSON.parse(localStorage.getItem(ALERT_MUTE_KEY) || '{}');
+      const now = Date.now();
+      for (const [key, until] of Object.entries(raw || {})) {
+        if (typeof until === 'number' && until > now) map.set(key, until);
+      }
+    } catch {
+      /* 忽略损坏的本地数据 */
+    }
+    return map;
+  }
+
+  function saveAlertMutes() {
+    const obj = {};
+    const now = Date.now();
+    for (const [key, until] of S.alertsMuted) if (until > now) obj[key] = until;
+    try {
+      localStorage.setItem(ALERT_MUTE_KEY, JSON.stringify(obj));
+    } catch {
+      /* 忽略 */
+    }
+  }
 
   function loadRecentHosts() {
     try {
@@ -219,6 +247,7 @@
 
     ensureSelection(snap);
     renderSidebar(snap);
+    renderAlerts(snap);
     if (S.add.open) renderAddDevices(snap);
     checkPendingConnect(snap);
 
@@ -280,7 +309,9 @@
         S.sidebarEls.set(dev.serial, el);
       }
       el.classList.toggle('active', dev.serial === S.selected);
-      el.querySelector('.dot').className = `dot ${dev.state === 'device' ? 'on' : ''}`;
+      const dotState = dev.state === 'device' ? (dev.alerts && dev.alerts.length ? 'warn' : 'on') : '';
+      el.querySelector('.dot').className = `dot ${dotState}`;
+      el.classList.toggle('alerting', Boolean(dev.alerts && dev.alerts.length));
       el.querySelector('.name').textContent = dev.info?.model || dev.serial;
       el.querySelector('.serial').textContent = dev.serial;
       const m = dev.metrics || {};
@@ -298,6 +329,80 @@
         S.sidebarEls.delete(serial);
       }
     }
+  }
+
+  /* ========================= 告警 ========================= */
+
+  /** 顶栏高度会随换行变化，滚动定位统一用 CSS 变量同步 */
+  function syncStackVars() {
+    const header = document.querySelector('.topbar');
+    const bar = $('#alertBar');
+    if (!header || !bar) return;
+    const top = Math.round(header.offsetHeight);
+    const total = top + (bar.classList.contains('hidden') ? 0 : Math.round(bar.offsetHeight));
+    const root = document.documentElement;
+    root.style.setProperty('--topbar-h', `${top}px`);
+    root.style.setProperty('--stack-h', `${total}px`);
+  }
+
+  function renderAlerts(snap) {
+    const now = Date.now();
+    const items = [];
+    for (const dev of snap.devices || []) {
+      for (const alert of dev.alerts || []) {
+        const key = `${dev.serial}:${alert.type}`;
+        if ((S.alertsMuted.get(key) || 0) > now) continue;
+        items.push({ key, serial: dev.serial, ...alert, level: alert.level || 'warn' });
+      }
+    }
+
+    $('#alertBar').classList.toggle('hidden', !items.length);
+    syncStackVars();
+    for (const item of items) notifyAlert(item, now);
+
+    const listEl = $('#alertList');
+    const sig = items.map((i) => `${i.key}|${i.message}`).join('\n');
+    if (listEl.dataset.sig !== sig) {
+      listEl.dataset.sig = sig;
+      listEl.textContent = '';
+      for (const item of items) {
+        const chip = document.createElement('span');
+        chip.className = `alert-item ${item.level === 'error' ? 'error' : ''}`;
+        chip.textContent = `${item.serial}：${item.message}`;
+        chip.title = '点击切换到该设备';
+        chip.addEventListener('click', () => selectDevice(item.serial));
+        listEl.appendChild(chip);
+      }
+    }
+    updateNotifyBtn();
+  }
+
+  function updateNotifyBtn() {
+    const show = 'Notification' in window && Notification.permission === 'default';
+    $('#notifyBtn').classList.toggle('hidden', !show);
+  }
+
+  function notifyAlert(item, now) {
+    if (!('Notification' in window) || Notification.permission !== 'granted') return;
+    const last = S.alertNotified.get(item.key) || 0;
+    if (now - last < 10 * 60 * 1000) return; // 同一类告警 10 分钟内只弹一次
+    S.alertNotified.set(item.key, now);
+    try {
+      new Notification('ADB 设备告警', { body: `${item.serial}：${item.message}`, tag: item.key });
+    } catch {
+      /* 不支持的浏览器环境 */
+    }
+  }
+
+  function muteCurrentAlerts() {
+    if (!S.snap) return;
+    const until = Date.now() + 5 * 60 * 1000;
+    for (const dev of S.snap.devices || []) {
+      for (const alert of dev.alerts || []) S.alertsMuted.set(`${dev.serial}:${alert.type}`, until);
+    }
+    saveAlertMutes();
+    renderAlerts(S.snap);
+    toast('5 分钟内不再提醒这些告警');
   }
 
   function selectDevice(serial) {
@@ -1619,8 +1724,18 @@
   let resizeTimer = null;
   window.addEventListener('resize', () => {
     clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(redrawCharts, 120);
+    resizeTimer = setTimeout(() => {
+      syncStackVars();
+      redrawCharts();
+    }, 120);
   });
+
+  if ('ResizeObserver' in window) {
+    const ro = new ResizeObserver(() => syncStackVars());
+    ro.observe(document.querySelector('.topbar'));
+    ro.observe(document.querySelector('#alertBar'));
+  }
+  syncStackVars();
 
   /* ========================= 启动 ========================= */
 
@@ -1634,6 +1749,20 @@
 
   setConn(false, '连接中…');
   S.add.hosts = loadRecentHosts();
+  S.alertsMuted = loadAlertMutes();
+
+  $('#alertMute').addEventListener('click', muteCurrentAlerts);
+  $('#notifyBtn').addEventListener('click', async () => {
+    if (!('Notification' in window)) return;
+    try {
+      await Notification.requestPermission();
+    } catch {
+      /* 忽略 */
+    }
+    updateNotifyBtn();
+    toast(Notification.permission === 'granted' ? '已开启桌面通知，告警出现时会提醒' : '通知未开启，可在浏览器设置中允许');
+  });
+  updateNotifyBtn();
   const initial = parseHash();
   if (initial.serial) S.selected = initial.serial;
   if (initial.tab && initial.tab !== 'overview') S.pendingTab = initial.tab;

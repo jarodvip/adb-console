@@ -3,6 +3,7 @@
 const { EventEmitter } = require('node:events');
 const adb = require('./adb');
 const P = require('./parse');
+const alertsLib = require('./alerts');
 
 const POLL_MS = Number(process.env.POLL_MS || 3000);
 const INFO_TTL = 10 * 60 * 1000; // 设备属性 10 分钟刷新一次
@@ -42,6 +43,7 @@ class Monitor extends EventEmitter {
     this.devices = new Map();
     this.tickNo = 0;
     this.adbError = null;
+    this.thresholds = alertsLib.loadThresholds();
     this._timer = null;
     this._running = false;
   }
@@ -224,6 +226,7 @@ class Monitor extends EventEmitter {
       info: d.info,
       metrics: d.state === 'device' || Object.keys(d.metrics).length ? d.metrics : null,
       error: d.error,
+      alerts: alertsLib.computeAlerts(d, this.thresholds),
     }));
     return {
       type: 'snapshot',
@@ -231,6 +234,7 @@ class Monitor extends EventEmitter {
       adbPath: adb.ADB_PATH,
       adbError: this.adbError,
       pollMs: POLL_MS,
+      thresholds: this.thresholds,
       devices,
     };
   }

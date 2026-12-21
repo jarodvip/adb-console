@@ -77,6 +77,8 @@ describe('服务端集成（fake adb）', () => {
         PORT: String(port),
         HOST: '127.0.0.1',
         POLL_MS: '200',
+        ALERT_CPU: '1', // 假设备 CPU 约 70%，确保告警链路被覆盖
+
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -111,6 +113,7 @@ describe('服务端集成（fake adb）', () => {
     if (proc && proc.exitCode == null && proc.signalCode == null) {
       proc.kill('SIGTERM');
       await until(() => proc.exitCode != null || proc.signalCode != null, 5000, 50).catch(() => proc.kill('SIGKILL'));
+
     }
     fs.rmSync(tmp, { recursive: true, force: true });
   });
@@ -122,6 +125,11 @@ describe('服务端集成（fake adb）', () => {
     assert.equal(health.body.adbPath, FIXTURE);
     assert.equal(health.body.adbError, null);
     assert.equal(health.body.online, 1);
+    assert.equal(health.body.alerting, 1);
+
+    assert.deepEqual(dev.alerts.map((a) => a.type), ['cpu']);
+    const snap = await getJSON(`${base}/api/devices`);
+    assert.deepEqual(snap.body.thresholds, { cpu: 1, mem: 90, temp: 80 });
 
     assert.equal(dev.serial, 'FAKE123');
     assert.equal(dev.state, 'device');

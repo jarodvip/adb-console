@@ -8,6 +8,7 @@ const express = require('express');
 const { WebSocketServer, WebSocket } = require('ws');
 
 const adb = require('./adb');
+const alertsLib = require('./alerts');
 const Monitor = require('./monitor');
 const Logcat = require('./logcat');
 const apps = require('./apps');
@@ -64,6 +65,8 @@ app.get('/api/health', (req, res) => {
     adbError: monitor.adbError,
     devices: devices.length,
     online: devices.filter((d) => d.state === 'device').length,
+    alerting: devices.filter((d) => alertsLib.computeAlerts(d, monitor.thresholds).length).length,
+    thresholds: monitor.thresholds,
     logcatStreams: logcat.streams.size,
   });
 });

@@ -218,6 +218,7 @@ main { max-width: 1440px; margin: 0 auto; padding: 22px 24px 60px; }
   background: var(--red);
 }
 .dot.on { background: var(--green); box-shadow: 0 0 10px rgba(52, 211, 153, 0.75); }
+.dot.warn { background: var(--amber); box-shadow: 0 0 10px rgba(251, 191, 36, 0.8); }
 
 .dev-text { display: flex; flex-direction: column; min-width: 0; }
 .model { font-size: 15px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -486,7 +487,7 @@ main { max-width: 1440px; margin: 0 auto; padding: 22px 24px 60px; }
 
 .layout {
   display: flex;
-  min-height: calc(100vh - 67px);
+  min-height: calc(100vh - var(--stack-h, 67px));
 }
 
 /* ---------------- 侧栏：设备列表 ---------------- */
@@ -497,9 +498,9 @@ main { max-width: 1440px; margin: 0 auto; padding: 22px 24px 60px; }
   display: flex;
   flex-direction: column;
   position: sticky;
-  top: 67px;
+  top: var(--stack-h, 67px);
   align-self: flex-start;
-  height: calc(100vh - 67px);
+  height: calc(100vh - var(--stack-h, 67px));
   border-right: 1px solid var(--line);
   background: rgba(13, 23, 41, 0.6);
 }
@@ -1018,4 +1019,59 @@ main { max-width: 1440px; margin: 0 auto; padding: 22px 24px 60px; }
   line-height: 1.6;
   white-space: pre-wrap;
   word-break: break-all;
+}
+
+/* ---------------- 告警条 ---------------- */
+
+.alert-bar {
+  position: sticky;
+  top: var(--topbar-h, 67px);
+  z-index: 28;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 8px 24px;
+  border-bottom: 1px solid var(--line);
+  background: linear-gradient(90deg, rgba(251, 191, 36, 0.12), rgba(248, 113, 113, 0.08));
+}
+
+.alert-list {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.alert-item {
+  padding: 3px 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(251, 191, 36, 0.45);
+  background: rgba(251, 191, 36, 0.1);
+  color: var(--amber);
+  font-size: 12.5px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.alert-item:hover { border-color: var(--amber); }
+
+.alert-item.error {
+  border-color: rgba(248, 113, 113, 0.5);
+  background: rgba(248, 113, 113, 0.12);
+  color: var(--red);
+}
+
+.alert-item.error:hover { border-color: var(--red); }
+
+.alert-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-left: auto;
+}
+
+@media (max-width: 560px) {
+  .alert-bar { padding: 8px 14px; }
+  .alert-actions { margin-left: 0; width: 100%; }
 }

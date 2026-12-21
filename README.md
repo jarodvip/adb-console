@@ -9,6 +9,7 @@
   - 无线地址会被记住，重启 adb 或服务启动时自动后台重连（失败时重试）
 - **应用管理**：列出用户/系统应用（`pm list packages -f`），搜索过滤、按包名排序、启动、停止、清除数据、导出 APK、卸载，点击行展开详情（版本、版本号、首次安装时间、权限数等）
 - **文件管理**：浏览目录（`ls -la`）、进入/返回上级、上传（支持拖拽整批文件到页面，带进度提示）、下载、新建文件夹、重命名、删除、按名称/大小/修改时间排序、图片与文本预览（`txt/log/json/xml/...` 直接读取，超过 256KB 截断）
+- **阈值告警**：CPU / 内存 / 温度超过阈值（`ALERT_CPU` / `ALERT_MEM` / `ALERT_TEMP`，默认 90% / 90% / 80°C）或设备离线、采集失败时，顶栏下出现告警条，侧栏设备亮黄点；点告警条芯片可跳转到对应设备，「忽略 5 分钟」按告警类型静默，开启桌面通知后系统弹窗提醒（同类告警 10 分钟内只弹一次）
 - 另外保留：实时截图（可 2 秒自动刷新）、电源菜单（唤醒 / 息屏 / 重启 / 关机，危险操作有自定义确认框）、实时 logcat（级别/关键词过滤、暂停、下载，FATAL/ANR 行高亮）、重启 adb
 - **URL 深链**：地址形如 `http://127.0.0.1:8787/#10.10.10.107%3A5555/files`，刷新或分享链接可直接打开指定设备的指定标签页
 - **响应式布局**：≥1100px 侧栏+工作区两栏、概览三列；≤900px 上下堆叠、设备列表横向滑动；≤560px 工具栏/标签自适应，无横向溢出
@@ -28,7 +29,7 @@ npm start
 ADB_PATH=/path/to/adb npm start
 ```
 
-其他环境变量：`PORT`（默认 8787）、`HOST`（默认 127.0.0.1，局域网访问设 `HOST=0.0.0.0`）、`POLL_MS`（默认 3000）、`MAX_UPLOAD`（单文件上传上限，默认 4GB）、`ADBMON_DATA_DIR`（记忆的无线设备存放目录，默认 `./data`）。
+其他环境变量：`PORT`（默认 8787）、`HOST`（默认 127.0.0.1，局域网访问设 `HOST=0.0.0.0`）、`POLL_MS`（默认 3000）、`MAX_UPLOAD`（单文件上传上限，默认 4GB）、`ADBMON_DATA_DIR`（记忆的无线设备存放目录，默认 `./data`）、`ALERT_CPU` / `ALERT_MEM`（默认 90，单位 %）、`ALERT_TEMP`（默认 80，单位 °C），告警阈值只做提醒、不会对设备执行任何操作。
 
 > 把 `HOST` 设为 `0.0.0.0` 会让本机 adb 能力暴露给局域网，且无鉴权，仅在受信任网络中使用。
 
@@ -87,7 +88,7 @@ adb connect 192.168.1.66:5555
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/devices` | 当前设备快照列表 |
-| GET | `/api/health` | 健康检查：运行时长、adb 路径/错误、设备数与日志流数 |
+| GET | `/api/health` | 健康检查：运行时长、adb 路径/错误、设备数/在线数/告警设备数、告警阈值、日志流数 |
 | POST | `/api/connect` | `{"host":"IP 或 IP:5555"}`，`adb connect`，返回设备完整地址 |
 | POST | `/api/pair` | `{"host":"IP:配对端口","code":"123456"}`，`adb pair`（Android 11+） |
 | POST | `/api/scan` | 立即执行一次设备轮询，返回最新快照 |
@@ -114,7 +115,7 @@ WebSocket `/ws`：服务端每 `POLL_MS` 推送 `{"type":"snapshot",...}`；`{"t
 - `server/monitor.js` 每 `POLL_MS` 执行一次 `adb devices -l`，对在线设备用**一条**合并的 `adb shell` 命令采集 `/proc/stat`、`/proc/meminfo`、`/proc/uptime`、`/proc/net/dev`、`/proc/loadavg`、`df -k`、`ps`，按“快慢分频”刷新电池/温度/IP 等，减少 adb 往返开销。
 - CPU 占用（总/每核）与网络速率基于相邻两次采样的计数差值计算。
 - 设备属性通过 `getprop` 获取，10 分钟缓存；分辨率/密度通过 `wm size`、`wm density` 缓存。
-- 快照经 WebSocket 推送到页面，前端用 canvas 绘制曲线，无需刷新。
+- 快照经 WebSocket 推送到页面，前端用 canvas 绘制曲线，无需刷新；快照里每台设备带 `alerts`（阈值越线/离线/采集失败），由 `server/alerts.js` 统一计算。
 - logcat 每台设备按需启动一个子进程，仅在有人订阅时存活，行数据按 250ms 批量推送。
 - 应用/文件操作全部走 REST；文件上传把请求体流式落盘后再 `adb push`，下载用 `adb exec-out cat` 直接回写响应，避免占用内存。
 - 无线设备地址持久化在 `data/wireless.json`，服务启动和重启 adb 后按 0s / 0.8s / 3s 三轮重试重连。
@@ -127,13 +128,14 @@ server/
   index.js    # HTTP + WebSocket 服务与路由
   monitor.js  # 设备轮询与指标计算
   parse.js    # shell 输出解析（含 df / ps / ls / pm / dumpsys package）
+  alerts.js   # 告警阈值与设备告警计算
   adb.js      # adb 路径探测与执行
   logcat.js   # 日志流进程管理
   apps.js     # 应用列表 / 详情 / 操作 / APK 导出
   files.js    # 文件浏览 / 上传下载 / 增删改
   remember.js # 记住无线设备地址（data/wireless.json）
 public/       # 前端页面（原生 JS，无构建）
-test/         # npm test（35 项）：解析器/无线记忆单元测试 + fake-adb 端到端测试
+test/         # npm test（44 项）：解析/记忆/告警单元测试 + fake-adb 端到端测试
   fixtures/fake-adb.js  # 测试用的假 adb，端到端测试无需真实设备
 PROMPTS.md    # 迭代开发用的提示词系统（固定上下文块、模板、路线图）
 ```
