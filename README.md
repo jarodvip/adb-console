@@ -6,11 +6,12 @@
 - **添加设备**：侧栏底部「＋ 添加设备」打开弹窗：
   - USB 页实时列出已插设备及其状态（已授权 / 待授权 / 离线），点「使用」切换，插拔约 1 秒自动刷新，可手动「重新扫描」
   - 无线页输入 `IP` 或 `IP:端口`（默认 5555）连接；最近连接过地址保存为快捷标签一键重连；Android 11+ 支持在同一弹窗内输入「配对地址 + 6 位配对码」完成 `adb pair`
-  - 无线地址会被记住，重启 adb 或服务启动时自动后台重连（失败时重试）
-- **应用管理**：列出用户/系统应用（`pm list packages -f`），搜索过滤、按包名排序、启动、停止、清除数据、导出 APK、卸载，点击行展开详情（版本、版本号、首次安装时间、权限数等）
+  - 无线地址会被记住，重启 adb 或服务启动时自动后台重连（失败时重试，仍失败则自动重启一次 adb 再连）
+  - 无线连接卡死（`No route to host` / `device not found`，常见于 adb 宿主跑久、电视休眠唤醒后）会自动恢复：连续两次采集失败先 `disconnect` + `connect`，仍不行就重启 adb 宿主并重连，页面右下角会有提示，全程无需手动点「重启 adb」
+- **应用管理**：列出用户/系统应用（`pm list packages -f`），搜索过滤、按包名排序、启动、停止、清除数据、导出 APK、**安装 APK（选文件或直接把 `.apk` 拖进应用页）**、卸载，点击行展开详情（版本、版本号、首次安装时间、权限数等）。安装走 `adb install -r`，覆盖安装保留数据，失败码（签名不一致、空间不足、版本降级、设备策略限制等）会翻译成可读原因
 - **文件管理**：浏览目录（`ls -la`）、进入/返回上级、上传（支持拖拽整批文件到页面，带进度提示）、下载、新建文件夹、重命名、删除、按名称/大小/修改时间排序、图片与文本预览（`txt/log/json/xml/...` 直接读取，超过 256KB 截断）
 - **阈值告警**：CPU / 内存 / 温度超过阈值（`ALERT_CPU` / `ALERT_MEM` / `ALERT_TEMP`，默认 90% / 90% / 80°C）或设备离线、采集失败时，顶栏下出现告警条，侧栏设备亮黄点；点告警条芯片可跳转到对应设备，「忽略 5 分钟」按告警类型静默，开启桌面通知后系统弹窗提醒（同类告警 10 分钟内只弹一次）
-- 另外保留：实时截图（可 2 秒自动刷新）、电源菜单（唤醒 / 息屏 / 重启 / 关机，危险操作有自定义确认框）、实时 logcat（级别/关键词过滤、暂停、下载，FATAL/ANR 行高亮）、重启 adb
+- 另外保留：实时截图（可 2 秒自动刷新）、电源菜单（唤醒 / 息屏 / 重启 / 关机，危险操作有自定义确认框）、实时 logcat（级别/关键词过滤、暂停、下载，FATAL/ANR 行高亮）、重启 adb、无线连接自动恢复
 - **URL 深链**：地址形如 `http://127.0.0.1:8787/#10.10.10.107%3A5555/files`，刷新或分享链接可直接打开指定设备的指定标签页
 - **响应式布局**：≥1100px 侧栏+工作区两栏、概览三列；≤900px 上下堆叠、设备列表横向滑动；≤560px 工具栏/标签自适应，无横向溢出
 
@@ -29,7 +30,7 @@ npm start
 ADB_PATH=/path/to/adb npm start
 ```
 
-其他环境变量：`PORT`（默认 8787）、`HOST`（默认 127.0.0.1，局域网访问设 `HOST=0.0.0.0`）、`POLL_MS`（默认 3000）、`MAX_UPLOAD`（单文件上传上限，默认 4GB）、`ADBMON_DATA_DIR`（记忆的无线设备存放目录，默认 `./data`）、`ALERT_CPU` / `ALERT_MEM`（默认 90，单位 %）、`ALERT_TEMP`（默认 80，单位 °C），告警阈值只做提醒、不会对设备执行任何操作。
+其他环境变量：`PORT`（默认 8787）、`HOST`（默认 127.0.0.1，局域网访问设 `HOST=0.0.0.0`）、`POLL_MS`（默认 3000）、`MAX_UPLOAD`（单文件上传上限，默认 4GB）、`INSTALL_TIMEOUT`（APK 安装超时，默认 180 秒）、`ADBMON_DATA_DIR`（记忆的无线设备存放目录，默认 `./data`）、`ALERT_CPU` / `ALERT_MEM`（默认 90，单位 %）、`ALERT_TEMP`（默认 80，单位 °C），告警阈值只做提醒、不会对设备执行任何操作。
 
 > 把 `HOST` 设为 `0.0.0.0` 会让本机 adb 能力暴露给局域网，且无鉴权，仅在受信任网络中使用。
 
@@ -101,6 +102,7 @@ adb connect 192.168.1.66:5555
 | GET | `/api/apps/:serial/detail?pkg=...` | 应用详情 |
 | POST | `/api/apps/:serial/action` | `{"action":"start\|stop\|clear\|uninstall","pkg":"..."}` |
 | GET | `/api/apps/:serial/apk?pkg=...` | 导出 APK（`pm path` + `exec-out cat` 流式下载） |
+| PUT | `/api/apps/:serial/install?name=...` | 请求体为 APK 文件，落盘后 `adb install -r`；返回 `{ok, message, code, detail}`，失败码翻译成中文。可选 `downgrade=1`（允许降级）、`testOnly=1`、`replace=0`（不覆盖） |
 | GET | `/api/fs/:serial/list?path=/sdcard` | 目录列表 |
 | GET | `/api/fs/:serial/download?path=...` | 流式下载文件 |
 | PUT | `/api/fs/:serial/upload?dir=...&name=...` | 请求体为文件内容，流式落盘后 `adb push`；超过 `MAX_UPLOAD` 返回 413 |
@@ -108,7 +110,7 @@ adb connect 192.168.1.66:5555
 | POST | `/api/fs/:serial/rename` | `{"from":"/sdcard/a.txt","to":"/sdcard/b.txt"}` |
 | POST | `/api/fs/:serial/delete` | `{"paths":["/sdcard/a.txt"]}` |
 
-WebSocket `/ws`：服务端每 `POLL_MS` 推送 `{"type":"snapshot",...}`；`{"type":"logcat:start","serial":"..."}` / `{"type":"logcat:stop","serial":"..."}` 控制 logcat 订阅，日志以 `logcat:lines` 批量推送。
+WebSocket `/ws`：服务端每 `POLL_MS` 推送 `{"type":"snapshot",...}`；`{"type":"logcat:start","serial":"..."}` / `{"type":"logcat:stop","serial":"..."}` 控制 logcat 订阅，日志以 `logcat:lines` 批量推送。无线连接自动恢复时额外推送 `{"type":"recover","action":"reconnect|restart","serial":"...","message":"..."}`，前端弹轻提示。
 
 ## 实现原理
 
@@ -117,8 +119,9 @@ WebSocket `/ws`：服务端每 `POLL_MS` 推送 `{"type":"snapshot",...}`；`{"t
 - 设备属性通过 `getprop` 获取，10 分钟缓存；分辨率/密度通过 `wm size`、`wm density` 缓存。
 - 快照经 WebSocket 推送到页面，前端用 canvas 绘制曲线，无需刷新；快照里每台设备带 `alerts`（阈值越线/离线/采集失败），由 `server/alerts.js` 统一计算。
 - logcat 每台设备按需启动一个子进程，仅在有人订阅时存活，行数据按 250ms 批量推送。
-- 应用/文件操作全部走 REST；文件上传把请求体流式落盘后再 `adb push`，下载用 `adb exec-out cat` 直接回写响应，避免占用内存。
-- 无线设备地址持久化在 `data/wireless.json`，服务启动和重启 adb 后按 0s / 0.8s / 3s 三轮重试重连。
+- 应用/文件操作全部走 REST；文件上传与 APK 安装都把请求体流式落盘（含 chunked 的字节数兜底限制），上传后 `adb push`、安装后 `adb install -r`，下载用 `adb exec-out cat` 直接回写响应，避免占用内存。
+- 无线设备地址持久化在 `data/wireless.json`，服务启动和重启 adb 后按 0s / 0.8s / 3s 三轮重试重连；三轮都失败则自动重启一次 adb 再试。
+- `server/recover.js` 负责识别“adb 通道卡死”（`No route to host`、`device not found`、`error: closed` 等连接层错误，区别于权限/解析类业务错误）：同一轮故障中连续 2 次失败触发 `disconnect` + `connect`，重连后再累计 2 次失败则 `kill-server` / `start-server` 并重连记住的设备（5 分钟冷却，冷却期内不再重启 adb）。
 - 根路径 `/` 禁止写入/删除，所有 shell 参数做单引号转义，避免注入。
 
 ## 目录结构
@@ -129,14 +132,15 @@ server/
   monitor.js  # 设备轮询与指标计算
   parse.js    # shell 输出解析（含 df / ps / ls / pm / dumpsys package）
   alerts.js   # 告警阈值与设备告警计算
+  recover.js  # 无线连接卡死时的自动恢复策略
   adb.js      # adb 路径探测与执行
   logcat.js   # 日志流进程管理
-  apps.js     # 应用列表 / 详情 / 操作 / APK 导出
+  apps.js     # 应用列表 / 详情 / 操作 / APK 导出与安装
   files.js    # 文件浏览 / 上传下载 / 增删改
   remember.js # 记住无线设备地址（data/wireless.json）
 public/       # 前端页面（原生 JS，无构建）
-test/         # npm test（44 项）：解析/记忆/告警单元测试 + fake-adb 端到端测试
-  fixtures/fake-adb.js  # 测试用的假 adb，端到端测试无需真实设备
+test/         # npm test（59 项）：解析/记忆/告警/恢复策略/失败码翻译单元测试 + fake-adb 端到端测试
+  fixtures/fake-adb.js  # 测试用的假 adb（含 install 与断连模拟），端到端测试无需真实设备
 PROMPTS.md    # 迭代开发用的提示词系统（固定上下文块、模板、路线图）
 ```
 
@@ -146,11 +150,12 @@ PROMPTS.md    # 迭代开发用的提示词系统（固定上下文块、模板�
 
 ## 已知限制
 
-已在小米电视（MiTV-ASTP0，Android 9，Intel 4 核，1920×1080，2GB RAM，`10.10.10.107:5555`）上实测：设备监控、应用列表/详情/启动/停止/导出 APK、文件浏览/上传（含拖拽）/下载/预览/新建/重命名/删除、屏幕唤醒、logcat、重启 adb 后自动重连均正常。
+已在小米电视（MiTV-ASTP0，Android 9，Intel 4 核，1920×1080，2GB RAM，`10.10.10.107:5555`）上实测：设备监控、应用列表/详情/启动/停止/导出 APK、文件浏览/上传（含拖拽）/下载/预览/新建/重命名/删除、屏幕唤醒、logcat、重启 adb 后自动重连均正常；APK 安装（含失败码翻译）与连接自动恢复由 fake-adb 端到端测试覆盖。
 
 - 部分电视盒子固件缺少 `dumpsys power` / 温度传感器输出，对应字段会显示 `--`。
 - Android 9 部分机型 `/proc/loadavg` 无读权限，负载一行显示为空（不影响其他指标）。
 - 少数机型 `screencap` 只能拍到黑帧（如本机测试的小米电视，屏幕实际输出为黑色），属固件限制。
+- APK 安装偶尔会在电视屏幕上弹出「是否允许安装」确认框，需要用遥控器点确认；被系统“应用验证”拦截时会返回 `INSTALL_FAILED_VERIFICATION_FAILURE`，页面会提示去开启“允许安装未知来源应用”。
 - 卸载使用 `pm uninstall --user 0`（当前用户），失败时回退普通卸载；系统应用通常无法卸载。
 - 电源菜单：部分电视盒子忽略 `KEYCODE_SLEEP`（发息屏无效）；`KEYCODE_POWER` 类按键可能让设备进入待机并断开 adbd。
 - `adb tcpip 5555` 在部分机型（如本机测试的小米电视）**不跨重启保持**：设备重启后需用 USB 重新执行一次，无线才会恢复。因此远程“重启”后很可能需要接线操作。

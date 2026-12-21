@@ -982,8 +982,9 @@ main { max-width: 1440px; margin: 0 auto; padding: 22px 24px 60px; }
 
 /* ---------------- 拖拽上传 / 排序 / 文本预览 ---------------- */
 
-.pane[data-pane='files'] { position: relative; }
-.pane[data-pane='files'].dropping::after {
+.pane[data-pane='files'],
+.pane[data-pane='apps'] { position: relative; }
+.pane.dropping::after {
   content: '松开即可上传到当前目录';
   position: absolute;
   inset: 10px;
@@ -997,6 +998,7 @@ main { max-width: 1440px; margin: 0 auto; padding: 22px 24px 60px; }
   pointer-events: none;
   z-index: 5;
 }
+.pane[data-pane='apps'].dropping::after { content: '松开即可安装 APK'; }
 
 .th-sort { cursor: pointer; user-select: none; white-space: nowrap; }
 .th-sort:hover { color: var(--text); }

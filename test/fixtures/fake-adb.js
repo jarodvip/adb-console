@@ -12,7 +12,9 @@ const os = require('node:os');
 const path = require('node:path');
 
 const ROOT = process.env.FAKE_FS_ROOT || path.join(os.tmpdir(), 'fake-adb-fs');
-const SERIAL = 'FAKE123';
+const SERIAL = process.env.FAKE_SERIAL || 'FAKE123';
+// 存在该文件时 shell 命令报连接层错误，用来模拟 adb 宿主卡死、验证自动恢复
+const NET_DOWN_FILE = process.env.FAKE_NET_DOWN_FILE || '';
 const PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
   'base64',
@@ -313,6 +315,30 @@ function logcat() {
   process.on('SIGINT', stop);
 }
 
+/**
+ * 模拟 `adb install`：文件内容里带特定标记时返回对应的失败码，
+ * 便于集成测试覆盖失败信息翻译；其它情况返回成功。
+ */
+function install(file) {
+  let buf;
+  try {
+    buf = fs.readFileSync(file);
+  } catch {
+    process.stdout.write('adb: failed to open file\nFailure [INSTALL_FAILED_INVALID_URI]\n');
+    process.exitCode = 1;
+    return;
+  }
+  const body = buf.toString('utf8');
+  const fail = (code) => {
+    process.stdout.write(`Failure [${code}]\n`);
+    process.exitCode = 1;
+  };
+  if (body.includes('FAIL_DOWNGRADE')) return fail('INSTALL_FAILED_VERSION_DOWNGRADE');
+  if (body.includes('FAIL_SIGNATURE')) return fail('INSTALL_FAILED_UPDATE_INCOMPATIBLE');
+  if (buf.length < 8) return fail('INSTALL_PARSE_FAILED_NOT_APK');
+  process.stdout.write('Performing Streamed Install\nSuccess\n');
+}
+
 /* ---------------- 入口 ---------------- */
 
 function main() {
@@ -340,10 +366,18 @@ function main() {
     case 'push':
       push(rest[0], rest[1]);
       break;
+    case 'install':
+      install(rest[rest.length - 1]);
+      break;
     case 'exec-out':
       execOut(rest.join(' '));
       break;
     case 'shell':
+      if (NET_DOWN_FILE && fs.existsSync(NET_DOWN_FILE)) {
+        process.stderr.write(`error: device '${SERIAL}' not found\n`);
+        process.exitCode = 1;
+        break;
+      }
       ensureFs();
       process.stdout.write(shell(rest.join(' ')));
       break;

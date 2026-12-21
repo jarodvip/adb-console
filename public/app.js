@@ -216,6 +216,10 @@
         if (msg.serial !== S.logs.serial) break;
         $('#lcHint').textContent = msg.running ? '实时输出中' : '日志流已结束';
         break;
+      case 'recover':
+        // 服务端发现 adb 通道卡死并自动重启/重连，给个轻提示
+        toast(msg.message || '检测到连接中断，已自动恢复');
+        break;
       default:
         break;
     }
@@ -783,6 +787,65 @@
         </tr>`,
       )
       .join('');
+  }
+
+  /** 上传 APK 并让服务器执行 adb install；onProgress(pct) 用于显示上传进度 */
+  function uploadAPK(serial, file, onProgress) {
+    return new Promise((resolve, reject) => {
+      const url = `/api/apps/${encodeURIComponent(serial)}/install?name=${encodeURIComponent(file.name)}`;
+      const xhr = new XMLHttpRequest();
+      xhr.open('PUT', url);
+      xhr.upload.onprogress = (e) => {
+        if (e.lengthComputable) onProgress(Math.round((e.loaded / e.total) * 100));
+      };
+      xhr.onload = () => {
+        let data = {};
+        try {
+          data = JSON.parse(xhr.responseText || '{}');
+        } catch {
+          /* 非 JSON 响应 */
+        }
+        if (xhr.status >= 200 && xhr.status < 300 && data.ok !== false) resolve(data);
+        else reject(new Error(data.message || `HTTP ${xhr.status}`));
+      };
+      xhr.onerror = () => reject(new Error('网络错误'));
+      xhr.onabort = () => reject(new Error('已取消'));
+      xhr.send(file);
+    });
+  }
+
+  async function appInstall(file) {
+    const dev = selectedDev();
+    if (!dev || !file) return;
+    if (!/\.apk$/i.test(file.name)) {
+      toast('请选择 .apk 文件');
+      return;
+    }
+    const size = fmtBytes(file.size);
+    const model = (dev.info && dev.info.model) || dev.serial;
+    const ok = await askConfirm({
+      title: '安装 APK',
+      text: `把 ${file.name}（${size}）安装到 ${model}？覆盖安装会保留应用数据；部分机型需要在电视上手动点「允许安装」。`,
+      ok: '安装',
+      danger: false,
+    });
+    if (!ok) return;
+    const btn = $('#appInstallBtn');
+    const hint = $('#appsHint');
+    btn.disabled = true;
+    hint.textContent = `上传 ${file.name} 0%`;
+    try {
+      const r = await uploadAPK(dev.serial, file, (pct) => {
+        hint.textContent = pct < 100 ? `上传 ${file.name} ${pct}%` : `设备端安装 ${file.name}…`;
+      });
+      toast(r.message || '安装成功');
+      await ensureApps(true);
+    } catch (err) {
+      toast(`安装失败：${err.message}`);
+      hint.textContent = '';
+    } finally {
+      btn.disabled = false;
+    }
   }
 
   async function appAction(pkg, act, btn) {
@@ -1585,6 +1648,36 @@
     renderApps();
   });
   $('#appsRefresh').addEventListener('click', () => ensureApps(true));
+  $('#appInstallBtn').addEventListener('click', () => $('#appInstall').click());
+  $('#appInstall').addEventListener('change', (e) => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (file) appInstall(file);
+  });
+  // 把 .apk 直接拖到「应用管理」面板也能安装
+  const appsPane = document.querySelector('[data-pane="apps"]');
+  const dragHasFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
+  appsPane.addEventListener('dragenter', (e) => {
+    if (!dragHasFiles(e) || !selectedDev()) return;
+    e.preventDefault();
+    appsPane.classList.add('dropping');
+  });
+  appsPane.addEventListener('dragover', (e) => {
+    if (!dragHasFiles(e) || !selectedDev()) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  });
+  appsPane.addEventListener('dragleave', (e) => {
+    if (appsPane.contains(e.relatedTarget)) return;
+    appsPane.classList.remove('dropping');
+  });
+  appsPane.addEventListener('drop', (e) => {
+    if (!dragHasFiles(e) || !selectedDev()) return;
+    e.preventDefault();
+    appsPane.classList.remove('dropping');
+    const file = e.dataTransfer.files && e.dataTransfer.files[0];
+    if (file) appInstall(file);
+  });
   document.querySelector('.apps-table thead .th-sort').addEventListener('click', () => {
     S.apps.sortDir = -S.apps.sortDir;
     renderApps();

@@ -3,6 +3,8 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms).unref());
+
 /** 记住上次连过的无线设备，adb 重启 / 服务重启后自动重连 */
 function filePath() {
   const dir = process.env.ADBMON_DATA_DIR || path.join(__dirname, '..', 'data');
@@ -46,4 +48,29 @@ function remove(serial) {
   if (load().delete(String(serial || '').trim())) persist();
 }
 
-module.exports = { list, add, remove, filePath };
+/**
+ * 重连记住的无线设备（服务启动 / adb 重启后用）。
+ * 部分设备的第一次 connect 会报 No route to host，所以分三轮、逐步拉长间隔重试。
+ * 返回重连失败的地址列表。
+ */
+async function reconnect(adb, { attempts = [0, 800, 3000] } = {}) {
+  const pending = new Set(list());
+  if (!pending.size) return [];
+  for (const wait of attempts) {
+    if (wait) await sleep(wait);
+    await Promise.all(
+      [...pending].map(async (target) => {
+        try {
+          const out = await adb.text(['connect', target], { timeout: 8000 });
+          if (/connected/i.test(out)) pending.delete(target);
+        } catch {
+          /* 留到下一次尝试 */
+        }
+      }),
+    );
+    if (!pending.size) break;
+  }
+  return [...pending];
+}
+
+module.exports = { list, add, remove, filePath, reconnect };

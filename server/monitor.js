@@ -4,6 +4,8 @@ const { EventEmitter } = require('node:events');
 const adb = require('./adb');
 const P = require('./parse');
 const alertsLib = require('./alerts');
+const remember = require('./remember');
+const { Recoverer } = require('./recover');
 
 const POLL_MS = Number(process.env.POLL_MS || 3000);
 const INFO_TTL = 10 * 60 * 1000; // 设备属性 10 分钟刷新一次
@@ -44,6 +46,7 @@ class Monitor extends EventEmitter {
     this.tickNo = 0;
     this.adbError = null;
     this.thresholds = alertsLib.loadThresholds();
+    this.recoverer = new Recoverer();
     this._timer = null;
     this._running = false;
   }
@@ -107,11 +110,10 @@ class Monitor extends EventEmitter {
           if (!seen.has(serial)) this.devices.delete(serial);
         }
 
-        await Promise.all(
-          [...this.devices.values()]
-            .filter((d) => d.state === 'device')
-            .map((d) => this.collect(d)),
-        );
+        const targets = [...this.devices.values()].filter((d) => d.state === 'device');
+        const actions = await Promise.all(targets.map((d) => this.collect(d)));
+        const pending = targets.map((d, i) => ({ dev: d, action: actions[i] })).filter((p) => p.action);
+        if (pending.length) await this.recoverAll(pending);
       }
     } finally {
       this._running = false;
@@ -129,6 +131,50 @@ class Monitor extends EventEmitter {
       dev.error = null;
     } catch (err) {
       dev.error = firstLine(err);
+    }
+    return this.recoverer.observe(dev.serial, dev.error);
+  }
+
+  /** 多台设备同时需要恢复时，重启 adb 只做一次 */
+  async recoverAll(pending) {
+    const restart = pending.find((p) => p.action === 'restart');
+    if (restart) return this.recover(restart.dev, 'restart');
+    for (const p of pending) await this.recover(p.dev, p.action);
+  }
+
+  /** 执行一次自动恢复：reconnect = disconnect+connect；restart = 重启 adb 宿主并重连 */
+  async recover(dev, action) {
+    const serial = dev.serial;
+    this.recoverer.clear(serial);
+    dev.recovering = action;
+    try {
+      if (action === 'restart') {
+        this.recoverer.markRestart();
+        await adb.text(['kill-server'], { timeout: 10000 });
+        await adb.text(['start-server'], { timeout: 30000 });
+        // 新宿主进程先单独重连出问题的那台，再统一重连记住的设备（含多轮重试）
+        await adb.text(['connect', serial], { timeout: 10000 }).catch(() => {});
+        const failed = await remember.reconnect(adb);
+        this.emit('recover', {
+          action,
+          serial,
+          message: failed.length
+            ? `adb 已自动重启，${failed.join('、')} 仍连不上，请检查设备网络调试`
+            : '检测到 adb 连接卡死，已自动重启 adb 并重连',
+        });
+      } else {
+        await adb.text(['disconnect', serial], { timeout: 5000 }).catch(() => {});
+        const out = await adb.text(['connect', serial], { timeout: 10000 });
+        this.emit('recover', {
+          action,
+          serial,
+          message: /connected/i.test(out) ? `连接中断，已自动重连 ${serial}` : `连接中断，自动重连 ${serial} 未成功`,
+        });
+      }
+    } catch (err) {
+      this.emit('recover', { action, serial, message: `自动恢复失败：${firstLine(err)}` });
+    } finally {
+      dev.recovering = null;
     }
   }
 

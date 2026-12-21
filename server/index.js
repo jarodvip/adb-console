@@ -102,29 +102,27 @@ app.post('/api/connect', async (req, res) => {
   }
 });
 
-/** 重连上次记住的无线设备（服务启动 / adb 重启后） */
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms).unref());
 
-/** 后台重连记住的无线设备，多次尝试（部分设备首次 connect 会报 No route to host） */
-async function reconnectRemembered() {
-  const pending = new Set(remember.list());
-  if (!pending.size) return [];
-  for (const wait of [0, 800, 3000]) {
-    if (wait) await sleep(wait);
-    await Promise.all(
-      [...pending].map(async (target) => {
-        try {
-          await adb.text(['connect', target], { timeout: 8000 });
-          pending.delete(target);
-        } catch {
-          /* 留到下一次尝试 */
-        }
-      }),
-    );
-    if (!pending.size) break;
+/**
+ * 重连上次记住的无线设备（服务启动 / adb 重启后）。
+ * 多轮重试仍失败时重启一次 adb 宿主再试——adb 跑久了 socket 会卡死，
+ * 表现就是设备明明在线、5555 也通，但 connect 一直报 No route to host。
+ */
+async function reconnectRemembered({ restartIfStuck = true } = {}) {
+  let pending = await remember.reconnect(adb);
+  if (pending.length && restartIfStuck) {
+    console.warn(`无线设备重连失败，重启 adb 后再试一次: ${pending.join('、')}`);
+    try {
+      await adb.text(['kill-server'], { timeout: 10000 });
+      await adb.text(['start-server'], { timeout: 30000 });
+      pending = await remember.reconnect(adb);
+    } catch (err) {
+      console.warn(`重启 adb 失败: ${firstLine(err)}`);
+    }
   }
   monitor.tick().catch(() => {});
-  return [...pending];
+  return pending;
 }
 
 app.post('/api/pair', async (req, res) => {
@@ -277,6 +275,37 @@ app.get('/api/apps/:serial/apk', async (req, res) => {
   }
 });
 
+/**
+ * 安装 APK：请求体就是 APK 文件本体。
+ * ?replace=1 覆盖安装（默认开）、?downgrade=1 允许降级、?testOnly=1 允许 testOnly APK
+ */
+app.put('/api/apps/:serial/install', async (req, res) => {
+  const dev = getDevice(req, res);
+  if (!dev) return;
+  if (declaredTooBig(req)) return fail(res, Object.assign(new Error(`文件超过 ${Math.round(MAX_UPLOAD / 1024 ** 3)}GB 上限`), { status: 413 }));
+  let tmp;
+  try {
+    tmp = await receiveBody(req, res);
+  } catch (err) {
+    return fail(res, err);
+  }
+  try {
+    const q = req.query || {};
+    const result = await apps.install(dev.serial, tmp, {
+      name: String(q.name || ''),
+      replace: q.replace !== '0',
+      downgrade: q.downgrade === '1',
+      testOnly: q.testOnly === '1',
+    });
+    monitor.tick().catch(() => {});
+    res.json(result);
+  } catch (err) {
+    fail(res, err);
+  } finally {
+    fs.promises.unlink(tmp).catch(() => {});
+  }
+});
+
 /* ---------------- 文件管理 ---------------- */
 
 app.get('/api/fs/:serial/list', async (req, res) => {
@@ -299,55 +328,70 @@ app.get('/api/fs/:serial/download', async (req, res) => {
   await deviceFiles.streamTo(dev.serial, target, res, target);
 });
 
-app.put('/api/fs/:serial/upload', (req, res) => {
-  const dev = getDevice(req, res);
-  if (!dev) return;
-  const dir = String(req.query.dir || '/sdcard');
-  const name = String(req.query.name || 'upload.bin');
-  const size = Number(req.headers['content-length'] || 0);
-  if (size > MAX_UPLOAD) return res.status(413).json({ ok: false, message: `文件超过 ${Math.round(MAX_UPLOAD / 1024 ** 3)}GB 上限` });
-
+/**
+ * 把请求体流式写入临时文件，返回文件路径。
+ * 失败时 reject 一个带 status 的错误，由调用方统一回包。
+ */
+function receiveBody(req, res, limit = MAX_UPLOAD) {
   const tmp = path.join(os.tmpdir(), `adbmon-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   const ws = fs.createWriteStream(tmp);
-  let done = false;
-  const cleanup = () => fs.promises.unlink(tmp).catch(() => {});
-  const abort = () => {
-    if (done) return;
-    done = true;
-    ws.destroy();
-    cleanup();
-    if (!res.headersSent) res.status(500).json({ ok: false, message: '上传中断' });
+  const tooBig = () => {
+    const err = new Error(`文件超过 ${Math.round(limit / 1024 ** 3)}GB 上限`);
+    err.status = 413;
+    return err;
   };
-  // 分块传输（chunked）时没有 Content-Length，按实际字节数兜底限制
-  let received = 0;
-  req.on('data', (chunk) => {
-    received += chunk.length;
-    if (received <= MAX_UPLOAD || done) return;
-    done = true;
-    req.unpipe(ws);
-    ws.destroy();
-    cleanup();
-    if (!res.headersSent) {
-      res.status(413).json({ ok: false, message: `文件超过 ${Math.round(MAX_UPLOAD / 1024 ** 3)}GB 上限` });
-    }
-    req.destroy();
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const cleanup = () => fs.promises.unlink(tmp).catch(() => {});
+    const end = (fn, arg, clean = true) => {
+      if (done) return;
+      done = true;
+      if (clean) cleanup();
+      fn(arg);
+    };
+    const abort = () => {
+      ws.destroy();
+      end(reject, new Error('上传中断'));
+    };
+    // 分块传输（chunked）时没有 Content-Length，按实际字节数兜底限制
+    let received = 0;
+    req.on('data', (chunk) => {
+      received += chunk.length;
+      if (received <= limit || done) return;
+      req.unpipe(ws);
+      req.destroy();
+      end(reject, tooBig());
+    });
+    req.on('aborted', abort);
+    req.on('error', abort);
+    ws.on('error', abort);
+    req.pipe(ws);
+    ws.on('finish', () => end(resolve, tmp, false));
   });
-  req.on('aborted', abort);
-  req.on('error', abort);
-  ws.on('error', abort);
-  req.pipe(ws);
-  ws.on('finish', async () => {
-    if (done) return;
-    done = true;
-    try {
-      const result = await deviceFiles.upload(dev.serial, dir, name, tmp);
-      res.json({ ok: true, ...result });
-    } catch (err) {
-      fail(res, err);
-    } finally {
-      cleanup();
-    }
-  });
+}
+
+const declaredTooBig = (req) => Number(req.headers['content-length'] || 0) > MAX_UPLOAD;
+
+app.put('/api/fs/:serial/upload', async (req, res) => {
+  const dev = getDevice(req, res);
+  if (!dev) return;
+  if (declaredTooBig(req)) return fail(res, Object.assign(new Error(`文件超过 ${Math.round(MAX_UPLOAD / 1024 ** 3)}GB 上限`), { status: 413 }));
+  const dir = String(req.query.dir || '/sdcard');
+  const name = String(req.query.name || 'upload.bin');
+  let tmp;
+  try {
+    tmp = await receiveBody(req, res);
+  } catch (err) {
+    return fail(res, err);
+  }
+  try {
+    const result = await deviceFiles.upload(dev.serial, dir, name, tmp);
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    fail(res, err);
+  } finally {
+    fs.promises.unlink(tmp).catch(() => {});
+  }
 });
 
 app.post('/api/fs/:serial/mkdir', async (req, res) => {
@@ -396,6 +440,10 @@ function broadcast(obj) {
 monitor.on('snapshot', (snap) => {
   broadcast(snap);
   logcat.prune(new Set(snap.devices.map((d) => d.serial)));
+});
+
+monitor.on('recover', (evt) => {
+  broadcast({ type: 'recover', ts: Date.now(), ...evt });
 });
 
 wss.on('connection', (ws) => {

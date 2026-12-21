@@ -263,6 +263,39 @@ describe('服务端集成（fake adb）', () => {
     assert.deepEqual([...buf.subarray(0, 4)], [0x89, 0x50, 0x4e, 0x47]);
   });
 
+  it('APK 安装：成功与失败信息翻译', async () => {
+    const put = (name, body) => fetch(`${base}/api/apps/FAKE123/install?name=${encodeURIComponent(name)}`, { method: 'PUT', body });
+
+    const ok = await put('demo.apk', 'PK\u0003\u0004 demo apk content');
+    assert.equal(ok.status, 200);
+    const okBody = await ok.json();
+    assert.equal(okBody.ok, true);
+    assert.equal(okBody.file, 'demo.apk');
+    assert.match(okBody.message, /成功/);
+
+    const sig = await put('bad.apk', 'FAIL_SIGNATURE apk content');
+    const sigBody = await sig.json();
+    assert.equal(sigBody.ok, false);
+    assert.equal(sigBody.code, 'INSTALL_FAILED_UPDATE_INCOMPATIBLE');
+    assert.match(sigBody.message, /签名不一致/);
+
+    const downgrade = await (await put('old.apk', 'FAIL_DOWNGRADE apk content')).json();
+    assert.equal(downgrade.ok, false);
+    assert.match(downgrade.message, /降级/);
+
+    const notApk = await (await put('tiny.apk', 'abc')).json();
+    assert.equal(notApk.ok, false);
+    assert.match(notApk.message, /不是有效的 APK/);
+
+    // 设备不存在时直接拒绝（响应先回，请求体可能未被读取，连接重置也算拒绝）
+    const missing = await fetch(`${base}/api/apps/NOPE/install?name=x.apk`, {
+      method: 'PUT',
+      body: 'abc',
+      signal: AbortSignal.timeout(5000),
+    }).catch((e) => e);
+    if (!(missing instanceof Error)) assert.equal(missing.status, 404);
+  });
+
   it('连接、扫描与断开', async () => {
     const c = await postJSON(`${base}/api/connect`, { host: '10.10.10.107' });
     assert.equal(c.body.ok, true);
@@ -302,6 +335,116 @@ describe('服务端集成（fake adb）', () => {
     assert.ok(seen.filter((m) => m.type === 'snapshot').every((m) => m.devices.length === 1));
 
     ws.send(JSON.stringify({ type: 'logcat:stop', serial: 'FAKE123' }));
+    ws.close();
+  });
+});
+
+describe('自动恢复（模拟 adb 通道卡死）', () => {
+  let proc;
+  let base;
+  let tmp;
+  let downFile;
+  let log = '';
+  const recovers = [];
+
+  before(async () => {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'adbmon-recover-'));
+    downFile = path.join(tmp, 'net-down');
+    const port = await freePort();
+    base = `http://127.0.0.1:${port}`;
+    proc = spawn(process.execPath, ['server/index.js'], {
+      cwd: REPO,
+      env: {
+        ...process.env,
+        HOME: path.join(tmp, 'home'),
+        ADB_PATH: FIXTURE,
+        ADBMON_DATA_DIR: path.join(tmp, 'data'),
+        FAKE_FS_ROOT: path.join(tmp, 'fs'),
+        FAKE_SERIAL: '10.10.10.107:5555',
+        FAKE_NET_DOWN_FILE: downFile,
+        PORT: String(port),
+        HOST: '127.0.0.1',
+        POLL_MS: '150',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    proc.stdout.on('data', (d) => (log += d));
+    proc.stderr.on('data', (d) => (log += d));
+
+    try {
+      await until(async () => {
+        if (proc.exitCode != null) throw new Error(`服务提前退出：${log}`);
+        try {
+          const { status, body } = await getJSON(`${base}/api/health`);
+          return status === 200 && body.ok;
+        } catch {
+          return false;
+        }
+      }, 10000, 80);
+      await until(async () => {
+        try {
+          const { body } = await getJSON(`${base}/api/devices`);
+          const d = body.devices && body.devices[0];
+          return d && d.serial === '10.10.10.107:5555' && d.metrics.cpu != null ? d : null;
+        } catch {
+          return null;
+        }
+      }, 15000, 80);
+    } catch (err) {
+      proc.kill('SIGKILL');
+      throw new Error(`${err.message}\n服务输出：\n${log}`);
+    }
+  });
+
+  after(async () => {
+    if (proc && proc.exitCode == null && proc.signalCode == null) {
+      proc.kill('SIGTERM');
+      await until(() => proc.exitCode != null || proc.signalCode != null, 5000, 50).catch(() => proc.kill('SIGKILL'));
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it('连续连接错误后先自动重连，仍失败则重启 adb，通道恢复后指标回来', async () => {
+    const ws = new WebSocket(`${base.replace('http', 'ws')}/ws`);
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(String(raw));
+      if (msg.type === 'recover') recovers.push(msg);
+    });
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('WebSocket 连接超时')), 5000);
+      ws.once('open', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+      ws.once('error', reject);
+    });
+
+    // 让 fake adb 的 shell 全部报 "device not found"，模拟 adb 宿主卡死
+    fs.writeFileSync(downFile, '1');
+
+    await until(() => recovers.some((r) => r.action === 'reconnect') && recovers.some((r) => r.action === 'restart'), 20000, 80);
+
+    const devDown = (await getJSON(`${base}/api/devices`)).body.devices[0];
+    assert.equal(devDown.state, 'device');
+    assert.ok(devDown.error, '通道故障期间应记录采集错误');
+    assert.ok(devDown.alerts.some((a) => a.type === 'error'), '通道故障应出现在告警里');
+
+    for (const r of recovers) {
+      assert.equal(r.serial, '10.10.10.107:5555');
+      assert.equal(typeof r.message, 'string');
+      assert.ok(r.message.length > 0);
+    }
+
+    // 通道恢复后监控应自愈，不需要人工干预
+    fs.unlinkSync(downFile);
+    const healthy = await until(async () => {
+      const { body } = await getJSON(`${base}/api/devices`);
+      const d = body.devices && body.devices[0];
+      return d && !d.error && d.metrics.cpu != null ? d : null;
+    }, 15000, 100);
+    assert.equal(healthy.state, 'device');
+    assert.equal(healthy.alerts.filter((a) => a.level === 'error').length, 0);
+
     ws.close();
   });
 });
