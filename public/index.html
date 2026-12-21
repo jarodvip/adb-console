@@ -38,7 +38,10 @@
 
 <div class="layout">
   <aside class="sidebar">
-    <div class="side-title">设备</div>
+    <div class="side-head">
+      <span class="side-title">设备</span>
+      <button id="wallBtn" class="btn ghost small" type="button" aria-pressed="false" title="以网格方式同时查看所有设备（快捷键 W）">总览墙</button>
+    </div>
     <div id="deviceList" class="device-list"></div>
     <div class="side-connect">
       <button id="addDevBtn" class="btn add-dev" type="button">＋ 添加设备</button>
@@ -55,6 +58,21 @@
         <li>连接卡住时点右上角「重启 adb」；仍不行就插 USB 线重新授权后再试。</li>
       </ol>
     </div>
+
+    <section id="wall" class="wall hidden" aria-labelledby="wallTitle">
+      <div class="wall-head">
+        <h2 id="wallTitle">多设备总览</h2>
+        <span id="wallSummary" class="dim small"></span>
+        <select id="wallSort" class="input select wall-sort" title="卡片排序">
+          <option value="cpu">按 CPU 排序</option>
+          <option value="mem">按内存排序</option>
+          <option value="temp">按温度排序</option>
+          <option value="name">按型号排序</option>
+        </select>
+        <span class="dim small wall-tip">点击任意设备进入详情，设备仍在后台持续监控</span>
+      </div>
+      <div id="wallGrid" class="wall-grid"></div>
+    </section>
 
     <div id="wsPane" class="ws-pane hidden">
       <div class="ws-head">

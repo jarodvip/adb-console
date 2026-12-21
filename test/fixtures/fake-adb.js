@@ -12,7 +12,14 @@ const os = require('node:os');
 const path = require('node:path');
 
 const ROOT = process.env.FAKE_FS_ROOT || path.join(os.tmpdir(), 'fake-adb-fs');
-const SERIAL = process.env.FAKE_SERIAL || 'FAKE123';
+// FAKE_SERIALS 支持逗号分隔的多台设备（总览墙联调用），默认单台
+const SERIALS = (process.env.FAKE_SERIALS || process.env.FAKE_SERIAL || 'FAKE123')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+const SERIAL = SERIALS[0];
+const MODELS = ['Fake TV Box', '客厅电视盒子', '书房投影仪'];
+let CURRENT = SERIAL;
 // 存在该文件时 shell 命令报连接层错误，用来模拟 adb 宿主卡死、验证自动恢复
 const NET_DOWN_FILE = process.env.FAKE_NET_DOWN_FILE || '';
 const PNG = Buffer.from(
@@ -44,9 +51,9 @@ function ensureFs() {
   }
 }
 
-/** 每次 shell 采集递增一次，让 CPU / 网络计数有差值 */
-function nextTick() {
-  const file = path.join(ROOT, '.tick');
+/** 每次 shell 采集递增一次，让 CPU / 网络计数有差值（按设备分开计数） */
+function nextTick(serial = CURRENT) {
+  const file = path.join(ROOT, `.tick-${String(serial).replace(/[^\w.-]/g, '_')}`);
   let n = 0;
   try {
     n = Number(fs.readFileSync(file, 'utf8')) || 0;
@@ -60,6 +67,11 @@ function nextTick() {
     /* 忽略 */
   }
   return n;
+}
+
+function serialIndex(serial = CURRENT) {
+  const i = SERIALS.indexOf(serial);
+  return i < 0 ? 0 : i;
 }
 
 /** 简单 shell 分词：支持单/双引号 */
@@ -89,37 +101,63 @@ function tokenize(cmd) {
 /* ---------------- 数据片段 ---------------- */
 
 function devicesOut() {
-  return [
-    'List of devices attached',
-    `${SERIAL} device product:fakeproduct model:Fake_TV device:fakebox transport_id:1`,
-    '',
-  ].join('\n');
+  // 文件每行是 "<序列号>"（从列表里拔掉）或 "<序列号> offline|unauthorized"（挂成离线/未授权），
+  // 用来验证总览墙的灰显与最后在线时间
+  const overrides = new Map();
+  const dropFile = process.env.FAKE_DROP_FILE || '';
+  if (dropFile) {
+    try {
+      for (const raw of fs.readFileSync(dropFile, 'utf8').split('\n')) {
+        const line = raw.trim();
+        if (!line) continue;
+        const [serial, state] = line.split(/\s+/);
+        overrides.set(serial, state || 'gone');
+      }
+    } catch {
+      /* 文件不存在视为全部在线 */
+    }
+  }
+  const lines = ['List of devices attached'];
+  SERIALS.forEach((serial, i) => {
+    const state = overrides.get(serial) || 'device';
+    if (state === 'gone') return;
+    if (state === 'device') {
+      lines.push(`${serial} device product:fakeproduct model:Fake_TV${i + 1} device:fakebox transport_id:${i + 1}`);
+    } else {
+      lines.push(`${serial} ${state}`);
+    }
+  });
+  lines.push('');
+  return lines.join('\n');
 }
 
-function loadInfoOut() {
+function loadInfoOut(serial = CURRENT) {
+  const model = MODELS[serialIndex(serial) % MODELS.length];
+  const size = serialIndex(serial) === 1 ? '1080x1920' : '1920x1080';
   return [
     '@@PROPS',
-    '[ro.product.model]: [Fake TV Box]',
+    `[ro.product.model]: [${model}]`,
     '[ro.product.manufacturer]: [FakeCorp]',
     '[ro.product.brand]: [fake]',
     '[ro.product.device]: [fakebox]',
     '[ro.build.version.release]: [11]',
     '[ro.build.version.sdk]: [30]',
     '[ro.build.display.id]: [RQ1A.210105.003]',
-    '[ro.serialno]: [FAKE123]',
+    `[ro.serialno]: [${serial}]`,
     '@@WMS',
-    'Physical size: 1920x1080',
+    `Physical size: ${size}`,
     '@@WMD',
     'Physical density: 320',
     '',
   ].join('\n');
 }
 
-function statsOut(cmd) {
-  const t = nextTick();
+function statsOut(cmd, serial = CURRENT) {
+  const t = nextTick(serial);
+  const idx = serialIndex(serial);
   const idle = 6000 + t * 120;
-  const busy = 4000 + t * 360;
-  const rx = 5_000_000 + t * 250_000;
+  const busy = 4000 + t * 360 + idx * 2400;
+  const rx = 5_000_000 + t * 250_000 + idx * 1_000_000;
   const tx = 900_000 + t * 120_000;
   const lines = [
     '@@STAT',
@@ -129,7 +167,7 @@ function statsOut(cmd) {
     '@@MEM',
     'MemTotal:        4125678 kB',
     'MemFree:          812000 kB',
-    'MemAvailable:    2000000 kB',
+    `MemAvailable:    ${2_000_000 - idx * 800_000} kB`,
     'Buffers:           64000 kB',
     'Cached:          1100000 kB',
     '@@UP',
@@ -150,7 +188,7 @@ function statsOut(cmd) {
       '  USB powered: true',
       '  status: 2',
       '  present: true',
-      '  level: 87',
+      `  level: ${Math.max(5, 87 - idx * 30)}`,
       '  scale: 100',
       '  voltage: 4000',
       '  temperature: 250',
@@ -221,8 +259,8 @@ function dumpPackage(pkg) {
 /* ---------------- 命令处理 ---------------- */
 
 function shell(cmd) {
-  if (cmd.includes('@@PROPS')) return loadInfoOut();
-  if (cmd.includes('@@STAT')) return statsOut(cmd);
+  if (cmd.includes('@@PROPS')) return loadInfoOut(CURRENT);
+  if (cmd.includes('@@STAT')) return statsOut(cmd, CURRENT);
 
   if (/^\s*ls\s+-la\s/.test(cmd)) {
     const tokens = tokenize(cmd);
@@ -343,7 +381,10 @@ function install(file) {
 
 function main() {
   const argv = process.argv.slice(2);
-  if (argv[0] === '-s') argv.splice(0, 2);
+  if (argv[0] === '-s') {
+    CURRENT = argv[1] || CURRENT;
+    argv.splice(0, 2);
+  }
   const [cmd, ...rest] = argv;
 
   switch (cmd) {
@@ -374,7 +415,7 @@ function main() {
       break;
     case 'shell':
       if (NET_DOWN_FILE && fs.existsSync(NET_DOWN_FILE)) {
-        process.stderr.write(`error: device '${SERIAL}' not found\n`);
+        process.stderr.write(`error: device '${CURRENT}' not found\n`);
         process.exitCode = 1;
         break;
       }

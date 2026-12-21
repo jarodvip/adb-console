@@ -448,3 +448,84 @@ describe('自动恢复（模拟 adb 通道卡死）', () => {
     ws.close();
   });
 });
+
+describe('多设备（总览墙数据源）', () => {
+  let proc;
+  let base;
+  let tmp;
+  let log = '';
+  const SERIALS = ['10.10.10.107:5555', 'FAKE123', '192.168.1.23:5555'];
+
+  before(async () => {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'adbmon-multi-'));
+    const port = await freePort();
+    base = `http://127.0.0.1:${port}`;
+    proc = spawn(process.execPath, ['server/index.js'], {
+      cwd: REPO,
+      env: {
+        ...process.env,
+        HOME: path.join(tmp, 'home'),
+        ADB_PATH: FIXTURE,
+        ADBMON_DATA_DIR: path.join(tmp, 'data'),
+        FAKE_FS_ROOT: path.join(tmp, 'fs'),
+        FAKE_SERIALS: SERIALS.join(','),
+        PORT: String(port),
+        HOST: '127.0.0.1',
+        POLL_MS: '150',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    proc.stdout.on('data', (d) => (log += d));
+    proc.stderr.on('data', (d) => (log += d));
+
+    try {
+      await until(async () => {
+        if (proc.exitCode != null) throw new Error(`服务提前退出：${log}`);
+        try {
+          const { status, body } = await getJSON(`${base}/api/health`);
+          return status === 200 && body.ok;
+        } catch {
+          return false;
+        }
+      }, 10000, 80);
+    } catch (err) {
+      proc.kill('SIGKILL');
+      throw new Error(`${err.message}\n服务输出：\n${log}`);
+    }
+  });
+
+  after(async () => {
+    if (proc && proc.exitCode == null && proc.signalCode == null) {
+      proc.kill('SIGTERM');
+      await until(() => proc.exitCode != null || proc.signalCode != null, 5000, 50).catch(() => proc.kill('SIGKILL'));
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it('同时上报多台设备，型号与指标各自独立', async () => {
+    const devices = await until(async () => {
+      try {
+        const { body } = await getJSON(`${base}/api/devices`);
+        const list = body.devices || [];
+        return list.length === SERIALS.length && list.every((d) => d.metrics.cpu != null) ? list : null;
+      } catch {
+        return null;
+      }
+    }, 15000, 100);
+
+    assert.deepEqual(
+      devices.map((d) => d.serial),
+      SERIALS,
+    );
+    for (const d of devices) {
+      assert.equal(d.state, 'device');
+      assert.ok(d.info && d.info.model, `${d.serial} 应带型号`);
+    }
+    const models = new Set(devices.map((d) => d.info.model));
+    assert.ok(models.size > 1, '不同设备应能区分型号');
+
+    // 假设备的可用内存按序号递减，因此内存占用占比要能区分开来
+    const mems = devices.map((d) => d.metrics.mem.percent);
+    assert.equal(new Set(mems).size, SERIALS.length, '每台设备的内存占用应各自独立');
+  });
+});

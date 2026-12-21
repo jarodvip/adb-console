@@ -74,6 +74,7 @@
     tab: 'overview',
     history: new Map(), // serial -> { cpu: [], mem: [], rx: [], tx: [] }
     sidebarEls: new Map(),
+    wall: { active: false, tiles: new Map(), seen: new Map(), sort: localStorage.getItem('adbmon.wallsort') || 'cpu' },
     apps: { serial: null, list: [], query: '', mode: 'user', openDetail: null, sortDir: 1 },
     fs: { serial: null, path: '/sdcard', entries: [], parent: null, name: null, sort: { key: 'name', dir: 1 } },
     logs: { serial: null, paused: false, minWeight: 2, keyword: '', lines: [], rerenderTimer: null },
@@ -242,6 +243,7 @@
     }
 
     for (const dev of snap.devices) {
+      if (dev.state === 'device') S.wall.seen.set(dev.serial, Date.now());
       const m = dev.metrics || {};
       if (m.cpu != null) pushHist(dev.serial, 'cpu', clampN(m.cpu, 0, 100));
       if (m.mem) pushHist(dev.serial, 'mem', clampN(m.mem.percent, 0, 100));
@@ -255,10 +257,18 @@
     if (S.add.open) renderAddDevices(snap);
     checkPendingConnect(snap);
 
+    applyViewMode();
+    if (wallVisible()) {
+      renderWall(snap);
+      syncHash();
+      return;
+    }
+
     const dev = selectedDev();
-    $('#wsPane').classList.toggle('hidden', !dev);
-    $('#empty').classList.toggle('hidden', Boolean(dev));
-    if (!dev) return;
+    if (!dev) {
+      syncHash();
+      return;
+    }
 
     renderWorkspaceHead(dev);
     if (S.tab === 'overview') renderOverview(dev);
@@ -410,6 +420,7 @@
   }
 
   function selectDevice(serial) {
+    if (S.wall.active) setWall(false);
     if (S.selected === serial) return;
     S.selected = serial;
     localStorage.setItem('adbmon.serial', serial);
@@ -430,13 +441,262 @@
     syncHash();
   }
 
-  /* ---------- URL 深链：#<serial>/<tab> ---------- */
+  /* ========================= 多设备总览墙 ========================= */
+
+  const SPARK_MAX = 60;
+
+  function wallVisible() {
+    return S.wall.active && Boolean(S.snap && (S.snap.devices || []).length);
+  }
+
+  function applyViewMode() {
+    const wallOn = wallVisible();
+    $('#wall').classList.toggle('hidden', !wallOn);
+    $('#wallBtn').classList.toggle('active', S.wall.active);
+    $('#wallBtn').setAttribute('aria-pressed', S.wall.active ? 'true' : 'false');
+    const dev = selectedDev();
+    $('#wsPane').classList.toggle('hidden', wallOn || !dev);
+    $('#empty').classList.toggle('hidden', wallOn || Boolean(dev));
+  }
+
+  function setWall(on) {
+    if (S.wall.active === on) return;
+    if (on) {
+      leaveLogs();
+      S.wall.active = true;
+      applyViewMode();
+      renderWall(S.snap);
+    } else {
+      S.wall.active = false;
+      applyViewMode();
+      refreshCurrentTab();
+    }
+    syncHash();
+  }
+
+  /** 从墙回到详情时，按当前标签页恢复对应视图（日志需要重新订阅） */
+  function refreshCurrentTab() {
+    const dev = selectedDev();
+    if (!dev) return;
+    renderWorkspaceHead(dev);
+    if (S.tab === 'apps') ensureApps();
+    else if (S.tab === 'files') ensureFiles();
+    else if (S.tab === 'logs') enterLogs();
+    else renderOverview(dev);
+  }
+
+  function openDevice(serial) {
+    if (S.selected !== serial) selectDevice(serial);
+    else if (S.wall.active) setWall(false);
+    if (S.tab !== 'overview') setTab('overview');
+    else {
+      const dev = selectedDev();
+      if (dev) {
+        renderWorkspaceHead(dev);
+        renderOverview(dev);
+      }
+    }
+    syncHash();
+  }
+
+  const BADGE_TEXT = { device: '在线', unauthorized: '未授权', offline: '离线' };
+
+  function wallTile(dev) {
+    const el = document.createElement('button');
+    el.type = 'button';
+    el.className = 'w-tile';
+    el.dataset.serial = dev.serial;
+    el.title = '打开详情';
+    el.innerHTML = `
+      <div class="w-top">
+        <span class="dot"></span>
+        <span class="w-name"></span>
+        <span class="w-badge badge"></span>
+      </div>
+      <span class="w-serial mono"></span>
+      <div class="w-metric">
+        <div class="w-row"><span class="w-k">CPU</span><span class="w-v w-cpu">—</span></div>
+        <canvas class="w-spark" aria-hidden="true"></canvas>
+      </div>
+      <div class="w-metric">
+        <div class="w-row"><span class="w-k">内存</span><span class="w-v w-mem">—</span></div>
+        <div class="bar"><i class="w-bar"></i></div>
+      </div>
+      <div class="w-foot"></div>
+      <div class="w-alert hidden"></div>`;
+    const tile = {
+      el,
+      dot: el.querySelector('.dot'),
+      name: el.querySelector('.w-name'),
+      badge: el.querySelector('.w-badge'),
+      serial: el.querySelector('.w-serial'),
+      cpu: el.querySelector('.w-cpu'),
+      mem: el.querySelector('.w-mem'),
+      bar: el.querySelector('.w-bar'),
+      spark: el.querySelector('.w-spark'),
+      foot: el.querySelector('.w-foot'),
+      alert: el.querySelector('.w-alert'),
+    };
+    el.addEventListener('click', () => openDevice(dev.serial));
+    return tile;
+  }
+
+  function updateWallTile(t, dev) {
+    const online = dev.state === 'device';
+    const alerts = dev.alerts || [];
+    const hasError = alerts.some((a) => a.level === 'error');
+    t.el.classList.toggle('offline', !online);
+    t.el.classList.toggle('alerting', online && alerts.length > 0);
+    t.el.classList.toggle('selected', dev.serial === S.selected);
+    t.dot.className = `dot ${online ? (alerts.length ? 'warn' : 'on') : ''}`;
+    t.name.textContent = dev.info?.model || dev.serial;
+    t.serial.textContent = dev.serial;
+    t.badge.textContent = BADGE_TEXT[dev.state] || '离线';
+    t.badge.className = `w-badge badge ${online ? (hasError ? 'warn' : 'ok') : 'warn'}`;
+
+    const m = dev.metrics || {};
+    const cpu = online && m.cpu != null ? clampN(m.cpu, 0, 100) : null;
+    const memPct = online && m.mem ? clampN(m.mem.percent, 0, 100) : null;
+    t.cpu.textContent = cpu != null ? `${Math.round(cpu)}%` : '—';
+    t.cpu.classList.toggle('hot', cpu != null && cpu > 85);
+    t.mem.textContent = memPct != null ? `${Math.round(memPct)}%` : '—';
+    t.bar.style.width = `${memPct != null ? memPct : 0}%`;
+    t.bar.classList.toggle('hot', memPct != null && memPct > 90);
+    drawSpark(t.spark, online ? historyOf(dev.serial).cpu : [], cpu != null && cpu > 85 ? '#f87171' : COLORS.cpu);
+
+    const foot = [];
+    if (online) {
+      if (m.temp != null) foot.push(`${m.temp}℃`);
+      if (m.screen) foot.push(m.screen === 'Awake' ? '亮屏' : '熄屏');
+      if (m.uptime != null) foot.push(fmtUptime(m.uptime));
+      if (m.rxRate != null) foot.push(`↓${fmtRate(m.rxRate)}`);
+    } else {
+      foot.push(dev.error || (dev.state === 'unauthorized' ? '未授权，需在设备上允许调试' : '设备不在线'));
+      const ago = fmtAgo(S.wall.seen.get(dev.serial));
+      if (ago) foot.push(ago);
+    }
+    t.foot.textContent = foot.join(' · ') || '—';
+
+    t.alert.textContent = alerts.map((a) => a.message).join('；');
+    t.alert.classList.toggle('hidden', !alerts.length);
+    t.alert.classList.toggle('error', hasError);
+  }
+
+  function drawSpark(canvas, values, color) {
+    const dpr = window.devicePixelRatio || 1;
+    const W = Math.round((canvas.clientWidth || 220) * dpr);
+    const H = Math.round((canvas.clientHeight || 34) * dpr);
+    if (!W || !H) return;
+    if (canvas.width !== W) canvas.width = W;
+    if (canvas.height !== H) canvas.height = H;
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+
+    ctx.strokeStyle = 'rgba(148,163,184,0.14)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, H - 0.5);
+    ctx.lineTo(W, H - 0.5);
+    ctx.stroke();
+
+    const pts = values.slice(-SPARK_MAX);
+    if (pts.length < 2) return;
+    const dx = W / (SPARK_MAX - 1);
+    const x0 = W - (pts.length - 1) * dx;
+    const yOf = (v) => H - 1 - (clampN(v, 0, 100) / 100) * (H - 5);
+
+    ctx.beginPath();
+    pts.forEach((v, i) => {
+      const x = x0 + i * dx;
+      const y = yOf(v);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.4 * dpr;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    ctx.stroke();
+
+    ctx.lineTo(W, H);
+    ctx.lineTo(x0, H);
+    ctx.closePath();
+    const g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, rgba(color, 0.28));
+    g.addColorStop(1, rgba(color, 0));
+    ctx.fillStyle = g;
+    ctx.fill();
+  }
+
+  /** 墙上的设备排序：在线优先，其余按所选指标降序（型号按名称升序） */
+  function sortWallDevices(list) {
+    const key = S.wall.sort;
+    const valueOf = (dev) => {
+      const m = dev.metrics || {};
+      if (key === 'mem') return m.mem ? m.mem.percent : -1;
+      if (key === 'temp') return m.temp != null ? m.temp : -1;
+      if (key === 'cpu') return m.cpu != null ? m.cpu : -1;
+      return 0;
+    };
+    const nameOf = (dev) => (dev.info?.model || dev.serial).toLowerCase();
+    return [...list].sort((a, b) => {
+      const aOn = a.state === 'device' ? 0 : 1;
+      const bOn = b.state === 'device' ? 0 : 1;
+      if (aOn !== bOn) return aOn - bOn;
+      if (key === 'name') return nameOf(a).localeCompare(nameOf(b), 'zh-Hans') || a.serial.localeCompare(b.serial);
+      return valueOf(b) - valueOf(a) || nameOf(a).localeCompare(nameOf(b), 'zh-Hans');
+    });
+  }
+
+  function fmtAgo(ts) {
+    if (!ts) return '';
+    const mins = Math.floor((Date.now() - ts) / 60000);
+    if (mins < 1) return '刚刚还在线';
+    if (mins < 60) return `${mins} 分钟前在线`;
+    const hours = Math.floor(mins / 60);
+    if (hours < 24) return `${hours} 小时前在线`;
+    return `${Math.floor(hours / 24)} 天前在线`;
+  }
+
+  function renderWall(snap) {
+    if (!snap) return;
+    const grid = $('#wallGrid');
+    const devices = sortWallDevices(snap.devices || []);
+    const active = new Set();
+    for (const dev of devices) {
+      active.add(dev.serial);
+      let t = S.wall.tiles.get(dev.serial);
+      if (!t) {
+        t = wallTile(dev);
+        S.wall.tiles.set(dev.serial, t);
+      }
+      grid.appendChild(t.el);
+      updateWallTile(t, dev);
+    }
+    for (const [serial, t] of [...S.wall.tiles]) {
+      if (active.has(serial)) continue;
+      t.el.remove();
+      S.wall.tiles.delete(serial);
+    }
+
+    const online = devices.filter((d) => d.state === 'device').length;
+    const alerting = devices.filter((d) => (d.alerts || []).length).length;
+    if (!devices.length) {
+      $('#wallSummary').textContent = '';
+      return;
+    }
+    $('#wallSummary').textContent = `${devices.length} 台设备 · ${online} 在线${alerting ? ` · ${alerting} 台有告警` : ''}`;
+  }
+
+  /* ---------- URL 深链：#wall 或 #<serial>/<tab> ---------- */
 
   const TABS = ['overview', 'apps', 'files', 'logs'];
 
   function parseHash() {
     const raw = location.hash.replace(/^#/, '');
-    if (!raw) return { serial: null, tab: null };
+    if (!raw) return { wall: false, serial: null, tab: null };
+    if (/^wall\/?$/i.test(raw)) return { wall: true, serial: null, tab: null };
     const [serialPart, tabPart] = raw.split('/');
     let serial = null;
     try {
@@ -445,15 +705,20 @@
       serial = null;
     }
     const tab = TABS.includes(tabPart) ? tabPart : null;
-    return { serial, tab };
+    return { wall: false, serial, tab };
   }
 
   function syncHash() {
-    const dev = selectedDev();
-    const parts = [];
-    if (dev) parts.push(encodeURIComponent(dev.serial));
-    if (dev && S.tab !== 'overview') parts.push(S.tab);
-    const next = parts.length ? `#${parts.join('/')}` : '';
+    let next = '';
+    if (wallVisible()) {
+      next = '#wall';
+    } else {
+      const dev = selectedDev();
+      const parts = [];
+      if (dev) parts.push(encodeURIComponent(dev.serial));
+      if (dev && S.tab !== 'overview') parts.push(S.tab);
+      next = parts.length ? `#${parts.join('/')}` : '';
+    }
     if (next) {
       if (location.hash !== next) history.replaceState(null, '', next);
     } else if (location.hash) {
@@ -1820,6 +2085,7 @@
     resizeTimer = setTimeout(() => {
       syncStackVars();
       redrawCharts();
+      if (wallVisible()) renderWall(S.snap);
     }, 120);
   });
 
@@ -1833,11 +2099,35 @@
   /* ========================= 启动 ========================= */
 
   window.addEventListener('hashchange', () => {
-    const { serial, tab } = parseHash();
+    const { wall, serial, tab } = parseHash();
+    if (wall) {
+      if (!S.wall.active) setWall(true);
+      return;
+    }
+    if (S.wall.active) setWall(false);
     const dev = serial && S.snap ? S.snap.devices.find((d) => d.serial === serial) : null;
     if (dev && serial !== S.selected) selectDevice(serial);
     if (tab && tab !== S.tab) setTab(tab);
     else if (!tab && S.tab !== 'overview') setTab('overview');
+  });
+
+  $('#wallBtn').addEventListener('click', () => setWall(!S.wall.active));
+
+  const wallSortEl = $('#wallSort');
+  wallSortEl.value = S.wall.sort;
+  wallSortEl.addEventListener('change', (e) => {
+    S.wall.sort = e.target.value;
+    localStorage.setItem('adbmon.wallsort', S.wall.sort);
+    if (wallVisible()) renderWall(S.snap);
+  });
+
+  // 快捷键：W 切换总览墙（输入框内不拦截）
+  document.addEventListener('keydown', (e) => {
+    if (e.key.toLowerCase() !== 'w' || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+    if (e.target instanceof Element && e.target.closest('input, textarea, select, [contenteditable="true"]')) return;
+    if (S.add.open || !$('#shotModal').classList.contains('hidden')) return;
+    e.preventDefault();
+    setWall(!S.wall.active);
   });
 
   setConn(false, '连接中…');
@@ -1857,6 +2147,7 @@
   });
   updateNotifyBtn();
   const initial = parseHash();
+  if (initial.wall) S.wall.active = true;
   if (initial.serial) S.selected = initial.serial;
   if (initial.tab && initial.tab !== 'overview') S.pendingTab = initial.tab;
   if (S.tab !== 'overview') setTab('overview');
