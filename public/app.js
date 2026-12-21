@@ -126,15 +126,31 @@
     el.textContent = text || (ok ? '已连接' : '已断开');
   }
 
+  let wsRetry = 0;
+  let wsEverOpen = false;
+
   function connectWS() {
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
     const ws = new WebSocket(`${proto}://${location.host}/ws`);
     S.ws = ws;
 
-    ws.onopen = () => setConn(true);
+    ws.onopen = () => {
+      const reconnected = wsEverOpen;
+      wsEverOpen = true;
+      wsRetry = 0;
+      setConn(true);
+      // 断线重连后恢复 logcat 订阅，否则页面会误显示“实时输出中”
+      if (reconnected && S.tab === 'logs' && S.logs.serial) {
+        sendWS({ type: 'logcat:start', serial: S.logs.serial });
+      }
+      // 断线期间设备上的应用/文件可能已变化，回到对应标签时静默刷新一次
+      if (reconnected && S.tab === 'apps') ensureApps();
+      if (reconnected && S.tab === 'files') ensureFiles();
+    };
     ws.onclose = () => {
-      setConn(false, '重连中…');
-      setTimeout(connectWS, 2000);
+      const delay = Math.min(30000, 1000 * 2 ** wsRetry++);
+      setConn(false, `已断开，${Math.round(delay / 1000)}s 后重连…`);
+      setTimeout(connectWS, delay);
     };
     ws.onerror = () => {
       try {

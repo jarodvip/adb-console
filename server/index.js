@@ -315,6 +315,20 @@ app.put('/api/fs/:serial/upload', (req, res) => {
     cleanup();
     if (!res.headersSent) res.status(500).json({ ok: false, message: '上传中断' });
   };
+  // 分块传输（chunked）时没有 Content-Length，按实际字节数兜底限制
+  let received = 0;
+  req.on('data', (chunk) => {
+    received += chunk.length;
+    if (received <= MAX_UPLOAD || done) return;
+    done = true;
+    req.unpipe(ws);
+    ws.destroy();
+    cleanup();
+    if (!res.headersSent) {
+      res.status(413).json({ ok: false, message: `文件超过 ${Math.round(MAX_UPLOAD / 1024 ** 3)}GB 上限` });
+    }
+    req.destroy();
+  });
   req.on('aborted', abort);
   req.on('error', abort);
   ws.on('error', abort);

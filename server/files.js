@@ -39,9 +39,12 @@ async function list(serial, rawPath) {
   const out = await adb.text(['-s', serial, 'shell', `ls -la ${quote(target)} 2>&1`], { timeout: 20000 });
   const entries = P.parseLs(String(out).split('\n'));
   if (!entries.length) {
-    const fail = /No such file|Permission denied|Not a directory|cannot access/i.exec(out);
-    if (fail) {
-      const err = new Error(fail[0] + (out.trim().split('\n').find((l) => fail.test(l)) || ''));
+    const failLine = String(out)
+      .split('\n')
+      .map((l) => l.trim())
+      .find((l) => l && /No such file|Permission denied|Not a directory|cannot access/i.test(l));
+    if (failLine) {
+      const err = new Error(failLine);
       err.status = 404;
       throw err;
     }

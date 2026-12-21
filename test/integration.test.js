@@ -1,0 +1,299 @@
+'use strict';
+
+/**
+ * 端到端集成测试：用 fake-adb 起真实服务，覆盖 HTTP 接口、WebSocket 推送与 logcat。
+ * 不需要真实设备。
+ */
+
+const { describe, it, before, after } = require('node:test');
+const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
+const net = require('node:net');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const WebSocket = require('ws');
+
+const REPO = path.join(__dirname, '..');
+const FIXTURE = path.join(__dirname, 'fixtures', 'fake-adb.js');
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.listen(0, '127.0.0.1', () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
+    });
+    srv.on('error', reject);
+  });
+}
+
+async function until(fn, timeout = 15000, step = 100) {
+  const start = Date.now();
+  while (Date.now() - start < timeout) {
+    const value = await fn();
+    if (value) return value;
+    await sleep(step);
+  }
+  throw new Error(`等待超时（${timeout}ms）`);
+}
+
+async function getJSON(url, opts) {
+  const res = await fetch(url, opts);
+  const text = await res.text();
+  let body = null;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    body = text;
+  }
+  return { status: res.status, body };
+}
+
+function postJSON(url, body) {
+  return getJSON(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+}
+
+describe('服务端集成（fake adb）', () => {
+  let proc;
+  let base;
+  let tmp;
+  let dev = null;
+
+  before(async () => {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'adbmon-e2e-'));
+    const port = await freePort();
+    base = `http://127.0.0.1:${port}`;
+    proc = spawn(process.execPath, ['server/index.js'], {
+      cwd: REPO,
+      env: {
+        ...process.env,
+        HOME: path.join(tmp, 'home'),
+        ADB_PATH: FIXTURE,
+        ADBMON_DATA_DIR: path.join(tmp, 'data'),
+        FAKE_FS_ROOT: path.join(tmp, 'fs'),
+        PORT: String(port),
+        HOST: '127.0.0.1',
+        POLL_MS: '200',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let log = '';
+    proc.stdout.on('data', (d) => (log += d));
+    proc.stderr.on('data', (d) => (log += d));
+
+    try {
+      await until(async () => {
+        if (proc.exitCode != null) throw new Error(`服务提前退出：${log}`);
+        try {
+          const { status, body } = await getJSON(`${base}/api/health`);
+          return status === 200 && body.ok;
+        } catch {
+          return false;
+        }
+      }, 10000, 80);
+
+      // 等到第 3 次轮询后才有进程表（monitor 按快慢分频采集）
+      dev = await until(async () => {
+        const { body } = await getJSON(`${base}/api/devices`);
+        const d = body.devices && body.devices[0];
+        return d && d.metrics && d.metrics.procs && d.metrics.procs.length ? d : null;
+      }, 15000, 80);
+    } catch (err) {
+      proc.kill('SIGKILL');
+      throw new Error(`${err.message}\n服务输出：\n${log}`);
+    }
+  });
+
+  after(async () => {
+    if (proc && proc.exitCode == null && proc.signalCode == null) {
+      proc.kill('SIGTERM');
+      await until(() => proc.exitCode != null || proc.signalCode != null, 5000, 50).catch(() => proc.kill('SIGKILL'));
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it('健康检查与设备快照', async () => {
+    const health = await getJSON(`${base}/api/health`);
+    assert.equal(health.status, 200);
+    assert.equal(health.body.ok, true);
+    assert.equal(health.body.adbPath, FIXTURE);
+    assert.equal(health.body.adbError, null);
+    assert.equal(health.body.online, 1);
+
+    assert.equal(dev.serial, 'FAKE123');
+    assert.equal(dev.state, 'device');
+    assert.equal(dev.info.model, 'Fake TV Box');
+    assert.equal(dev.info.brand, 'FakeCorp');
+    assert.equal(dev.info.android, '11');
+    assert.equal(dev.info.resolution, '1920x1080');
+    assert.equal(dev.info.density, '320');
+
+    assert.equal(typeof dev.metrics.cpu, 'number');
+    assert.ok(dev.metrics.cpu >= 0 && dev.metrics.cpu <= 100);
+    assert.equal(dev.metrics.cores.length, 2);
+    assert.equal(dev.metrics.mem.total, 4125678 * 1024);
+    assert.equal(dev.metrics.battery.level, 87);
+    assert.equal(dev.metrics.screen, 'Awake');
+    assert.equal(dev.metrics.temp, 42);
+    assert.equal(dev.metrics.procs[0].name, 'com.example.fake');
+    assert.equal(typeof dev.metrics.rxRate, 'number');
+  });
+
+  it('磁盘、IP 等信息', async () => {
+    const d = await until(async () => {
+      const { body } = await getJSON(`${base}/api/devices`);
+      const item = body.devices[0];
+      return item && item.metrics.disks && item.metrics.disks.length ? item : null;
+    }, 8000, 80);
+
+    const data = d.metrics.disks.find((x) => x.mount === '/data');
+    assert.ok(data, '应有 /data 分区');
+    assert.equal(data.pct, 75);
+    assert.equal(d.info.ip, '10.10.10.107');
+  });
+
+  it('文件浏览、下载与上传', async () => {
+    const list = await getJSON(`${base}/api/fs/FAKE123/list?path=/sdcard`);
+    assert.equal(list.status, 200);
+    assert.equal(list.body.path, '/sdcard');
+    const names = list.body.entries.map((e) => e.name);
+    assert.ok(names.includes('Documents'));
+    assert.ok(names.includes('hello.txt'));
+    assert.equal(list.body.entries.find((e) => e.name === 'Documents').type, 'dir');
+
+    const dl = await fetch(`${base}/api/fs/FAKE123/download?path=/sdcard/hello.txt`);
+    assert.equal(dl.status, 200);
+    assert.equal(await dl.text(), 'hello from fake\n');
+
+    const up = await fetch(`${base}/api/fs/FAKE123/upload?dir=/sdcard&name=uploaded.txt`, {
+      method: 'PUT',
+      body: 'uploaded content',
+    });
+    assert.equal(up.status, 200);
+    assert.equal((await up.json()).ok, true);
+
+    const again = await fetch(`${base}/api/fs/FAKE123/download?path=/sdcard/uploaded.txt`);
+    assert.equal(await again.text(), 'uploaded content');
+  });
+
+  it('文件新建、重命名与删除', async () => {
+    const mk = await postJSON(`${base}/api/fs/FAKE123/mkdir`, { path: '/sdcard/NewDir' });
+    assert.equal(mk.body.ok, true);
+
+    const list = await getJSON(`${base}/api/fs/FAKE123/list?path=/sdcard`);
+    assert.ok(list.body.entries.some((e) => e.name === 'NewDir' && e.type === 'dir'));
+
+    const rn = await postJSON(`${base}/api/fs/FAKE123/rename`, {
+      from: '/sdcard/uploaded.txt',
+      to: '/sdcard/renamed.txt',
+    });
+    assert.equal(rn.body.ok, true);
+    const dl = await fetch(`${base}/api/fs/FAKE123/download?path=/sdcard/renamed.txt`);
+    assert.equal(await dl.text(), 'uploaded content');
+
+    const del = await postJSON(`${base}/api/fs/FAKE123/delete`, { paths: ['/sdcard/NewDir', '/sdcard/renamed.txt'] });
+    assert.equal(del.body.ok, true);
+    const gone = await getJSON(`${base}/api/fs/FAKE123/list?path=/sdcard/renamed.txt`);
+    assert.equal(gone.status, 404);
+  });
+
+  it('文件接口的校验与错误', async () => {
+    assert.equal((await postJSON(`${base}/api/fs/FAKE123/mkdir`, { path: '/' })).status, 400);
+    assert.equal((await postJSON(`${base}/api/fs/FAKE123/delete`, { paths: [] })).status, 400);
+    assert.equal((await getJSON(`${base}/api/fs/NOPE/list`)).status, 404);
+    assert.equal((await fetch(`${base}/api/fs/FAKE123/download?path=relative.txt`)).status, 400);
+    assert.equal((await getJSON(`${base}/api/fs/FAKE123/list?path=/sdcard/hello.txt`)).status, 404);
+  });
+
+  it('应用列表与详情', async () => {
+    const list = await getJSON(`${base}/api/apps/FAKE123`);
+    assert.equal(list.status, 200);
+    assert.equal(list.body.packages.length, 2);
+    assert.equal(list.body.packages.find((p) => p.pkg === 'com.example.fake').system, false);
+    assert.equal(list.body.packages.find((p) => p.pkg === 'com.android.settings').system, true);
+
+    const detail = await getJSON(`${base}/api/apps/FAKE123/detail?pkg=com.example.fake`);
+    assert.equal(detail.status, 200);
+    assert.equal(detail.body.versionName, '1.2.3');
+    assert.equal(detail.body.versionCode, '3');
+    assert.equal(detail.body.targetSdk, '33');
+    assert.equal(detail.body.apkSize, 8);
+    assert.equal(detail.body.dataDir, '/data/user/0/com.example.fake');
+  });
+
+  it('应用操作与 APK 导出', async () => {
+    for (const action of ['start', 'stop', 'clear', 'uninstall']) {
+      const r = await postJSON(`${base}/api/apps/FAKE123/action`, { action, pkg: 'com.example.fake' });
+      assert.equal(r.status, 200, action);
+      assert.equal(r.body.ok, true, action);
+    }
+    assert.equal((await postJSON(`${base}/api/apps/FAKE123/action`, { action: 'nope', pkg: 'com.example.fake' })).status, 400);
+    assert.equal((await getJSON(`${base}/api/apps/FAKE123/detail?pkg=..%2Fetc`)).status, 400);
+
+    const apk = await fetch(`${base}/api/apps/FAKE123/apk?pkg=com.example.fake`);
+    assert.equal(apk.status, 200);
+    assert.match(apk.headers.get('content-disposition') || '', /attachment/);
+    assert.equal(await apk.text(), 'FAKEAPK\n');
+  });
+
+  it('电源操作与截图', async () => {
+    for (const action of ['wake', 'sleep', 'stayon', 'stayoff', 'reboot', 'poweroff']) {
+      const r = await postJSON(`${base}/api/devices/FAKE123/power`, { action });
+      assert.equal(r.status, 200, action);
+      assert.equal(r.body.ok, true, action);
+    }
+    assert.equal((await postJSON(`${base}/api/devices/FAKE123/power`, { action: 'nuke' })).status, 400);
+    assert.equal((await postJSON(`${base}/api/devices/NOPE/power`, { action: 'wake' })).status, 404);
+
+    const shot = await fetch(`${base}/api/screenshot/FAKE123`);
+    assert.equal(shot.status, 200);
+    assert.equal(shot.headers.get('content-type'), 'image/png');
+    const buf = Buffer.from(await shot.arrayBuffer());
+    assert.deepEqual([...buf.subarray(0, 4)], [0x89, 0x50, 0x4e, 0x47]);
+  });
+
+  it('连接、扫描与断开', async () => {
+    const c = await postJSON(`${base}/api/connect`, { host: '10.10.10.107' });
+    assert.equal(c.body.ok, true);
+    assert.equal(c.body.target, '10.10.10.107:5555');
+    assert.equal((await postJSON(`${base}/api/connect`, { host: 'http://evil' })).status, 400);
+
+    const scan = await postJSON(`${base}/api/scan`, {});
+    assert.equal(scan.status, 200);
+    assert.equal(scan.body.devices.length, 1);
+
+    assert.equal((await postJSON(`${base}/api/disconnect`, { serial: '10.10.10.107:5555' })).status, 200);
+    assert.equal((await postJSON(`${base}/api/disconnect`, { serial: 'FAKE123' })).status, 400);
+  });
+
+  it('WebSocket 快照与 logcat 推送', async () => {
+    const ws = new WebSocket(`${base.replace('http', 'ws')}/ws`);
+    const seen = [];
+
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('等待 logcat 超时')), 8000);
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(String(raw));
+        seen.push(msg);
+        if (msg.type === 'snapshot') ws.send(JSON.stringify({ type: 'logcat:start', serial: 'FAKE123' }));
+        if (msg.type === 'logcat:lines' && msg.lines.some((l) => l.includes('FATAL EXCEPTION'))) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      ws.on('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+
+    assert.ok(seen.some((m) => m.type === 'logcat:status' && m.running === true));
+    assert.ok(seen.filter((m) => m.type === 'snapshot').every((m) => m.devices.length === 1));
+
+    ws.send(JSON.stringify({ type: 'logcat:stop', serial: 'FAKE123' }));
+    ws.close();
+  });
+});

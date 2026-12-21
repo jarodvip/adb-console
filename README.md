@@ -36,7 +36,7 @@ ADB_PATH=/path/to/adb npm start
 
 ## 部署（上线）
 
-要求 Node.js ≥ 18，只依赖 express / ws 两个包，无构建步骤：
+要求 Node.js ≥ 20，只依赖 express / ws 两个包，无构建步骤：
 
 ```bash
 npm ci --omit=dev
@@ -133,7 +133,8 @@ server/
   files.js    # 文件浏览 / 上传下载 / 增删改
   remember.js # 记住无线设备地址（data/wireless.json）
 public/       # 前端页面（原生 JS，无构建）
-test/         # 解析器与无线记忆单元测试：npm test（25 项）
+test/         # npm test（35 项）：解析器/无线记忆单元测试 + fake-adb 端到端测试
+  fixtures/fake-adb.js  # 测试用的假 adb，端到端测试无需真实设备
 PROMPTS.md    # 迭代开发用的提示词系统（固定上下文块、模板、路线图）
 ```
 
