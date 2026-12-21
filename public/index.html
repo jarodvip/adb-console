@@ -1,0 +1,283 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ADB 设备控制台</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="logo">◉</span>
+    <div class="brand-text">
+      <h1>ADB 设备控制台</h1>
+      <div class="sub">
+        <span id="conn" class="conn off">连接中…</span>
+        <span class="sep">·</span>
+        <span id="devCount">0 台设备</span>
+        <span class="sep">·</span>
+        <span id="adbPath" class="mono dim">adb</span>
+        <span id="adbErr" class="chip-stat err hidden"></span>
+      </div>
+    </div>
+  </div>
+  <div class="actions">
+    <button id="restartAdbBtn" class="btn ghost" type="button">重启 adb</button>
+  </div>
+</header>
+
+<div class="layout">
+  <aside class="sidebar">
+    <div class="side-title">设备</div>
+    <div id="deviceList" class="device-list"></div>
+    <div class="side-connect">
+      <button id="addDevBtn" class="btn add-dev" type="button">＋ 添加设备</button>
+    </div>
+  </aside>
+
+  <main class="workspace">
+    <div id="empty" class="empty hidden">
+      <div class="empty-icon">🖥️</div>
+      <h2>未检测到设备</h2>
+      <ol class="tips">
+        <li>用数据线连接设备，开启「USB 调试」，并在设备弹窗中允许本机授权。</li>
+        <li>无线 / 电视盒子：点左下角「添加设备」输入 IP 连接（设备端也可先执行 <code>adb tcpip 5555</code>）。</li>
+        <li>连接卡住时点「重启 adb」；无线设备可在设备端执行 <code>adb tcpip 5555</code> 后点「添加设备」。</li>
+      </ol>
+    </div>
+
+    <div id="wsPane" class="ws-pane hidden">
+      <div class="ws-head">
+        <div class="ws-title">
+          <span id="devDot" class="dot"></span>
+          <div class="ws-title-text">
+            <h2 id="devTitle">—</h2>
+            <div class="ws-sub">
+              <span id="devSerial" class="mono">—</span>
+              <span class="sep">·</span>
+              <span id="devMeta">—</span>
+            </div>
+          </div>
+        </div>
+        <div class="ws-actions">
+          <span id="devBadge" class="badge ok">在线</span>
+          <div class="power-wrap">
+            <button id="powerBtn" class="btn ghost" type="button" title="电源操作：唤醒 / 息屏 / 重启 / 关机" aria-haspopup="menu" aria-expanded="false">电源 ▾</button>
+            <div id="powerMenu" class="power-menu hidden" role="menu" aria-label="电源操作">
+              <button data-power="wake" type="button" role="menuitem">唤醒 / 亮屏</button>
+              <button data-power="sleep" type="button" role="menuitem">锁屏 / 息屏</button>
+              <div class="power-sep" role="separator"></div>
+              <button data-power="stayon" type="button" role="menuitem">开启屏幕常亮</button>
+              <button data-power="stayoff" type="button" role="menuitem">关闭屏幕常亮</button>
+              <div class="power-sep" role="separator"></div>
+              <button data-power="reboot" type="button" role="menuitem">重启设备</button>
+              <button data-power="poweroff" type="button" role="menuitem" class="danger">关机</button>
+            </div>
+          </div>
+          <button id="shotOpen" class="btn ghost" type="button">截图</button>
+        </div>
+      </div>
+
+      <nav class="tabs" id="tabs">
+        <button class="tab active" data-tab="overview" type="button">概览</button>
+        <button class="tab" data-tab="apps" type="button">应用管理</button>
+        <button class="tab" data-tab="files" type="button">文件管理</button>
+        <button class="tab" data-tab="logs" type="button">实时日志</button>
+      </nav>
+
+      <!-- 概览 -->
+      <section class="pane" data-pane="overview">
+        <div class="ov-grid">
+          <div class="card ov wide">
+            <div class="card-title"><span>CPU</span><b id="cpuNow">—</b><span id="cpuMeta" class="dim"></span></div>
+            <canvas id="chartCpu" class="chart-canvas"></canvas>
+            <div id="cores" class="cores"></div>
+          </div>
+          <div class="card ov">
+            <div class="card-title"><span>内存</span><b id="memNow">—</b></div>
+            <canvas id="chartMem" class="chart-canvas"></canvas>
+            <div class="bar"><i id="memBar" class="bar-mem" style="width:0"></i></div>
+            <div id="memMeta" class="dim small"></div>
+          </div>
+          <div class="card ov wide">
+            <div class="card-title"><span>网络</span><b id="netNow">—</b></div>
+            <canvas id="chartNet" class="chart-canvas"></canvas>
+            <div class="legend">
+              <span class="lg down">↓ <b id="rxNow">—</b></span>
+              <span class="lg up">↑ <b id="txNow">—</b></span>
+              <span class="dim small" id="netTotal"></span>
+            </div>
+          </div>
+          <div class="card ov">
+            <div class="card-title"><span>存储</span><b id="diskNow">—</b></div>
+            <div id="diskList" class="disk-list"></div>
+          </div>
+          <div class="card ov wide">
+            <div class="card-title"><span>进程占用 TOP</span><span class="dim small" id="procHint"></span></div>
+            <table class="table proc-table">
+              <thead><tr><th>进程</th><th>PID</th><th class="th-sort" data-sort="cpu">CPU</th><th class="th-sort" data-sort="mem">内存</th></tr></thead>
+              <tbody id="procBody"></tbody>
+            </table>
+          </div>
+          <div class="card ov">
+            <div class="card-title"><span>设备信息</span></div>
+            <dl id="infoGrid" class="info-grid"></dl>
+          </div>
+        </div>
+      </section>
+
+      <!-- 应用 -->
+      <section class="pane hidden" data-pane="apps">
+        <div class="toolbar">
+          <input id="appSearch" class="input" placeholder="搜索包名" spellcheck="false">
+          <select id="appFilter" class="input select">
+            <option value="user">用户应用</option>
+            <option value="system">系统应用</option>
+            <option value="all">全部应用</option>
+          </select>
+          <button id="appsRefresh" class="btn ghost" type="button">刷新</button>
+          <span id="appsHint" class="dim small"></span>
+        </div>
+        <div class="table-wrap">
+          <table class="table apps-table">
+            <thead><tr><th class="th-sort" data-sort="pkg">应用</th><th class="col-ver">版本</th><th class="col-actions">操作</th></tr></thead>
+            <tbody id="appsBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 文件 -->
+      <section class="pane hidden" data-pane="files">
+        <div class="toolbar">
+          <button id="fsUp" class="btn ghost small" type="button">↑ 上级</button>
+          <input id="fsPathInput" class="input mono" spellcheck="false">
+          <button id="fsRefresh" class="btn ghost small" type="button">刷新</button>
+          <button id="fsMkdir" class="btn ghost small" type="button">新建文件夹</button>
+          <button id="fsUploadBtn" class="btn small" type="button">上传文件</button>
+          <input id="fsUpload" type="file" multiple hidden>
+          <span id="fsHint" class="dim small"></span>
+        </div>
+        <div class="table-wrap">
+          <table class="table fs-table">
+            <thead><tr><th class="th-sort" data-sort="name">名称</th><th class="th-sort col-size" data-sort="size">大小</th><th class="th-sort col-time" data-sort="mtime">修改时间</th><th class="col-actions"></th></tr></thead>
+            <tbody id="fsBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 日志 -->
+      <section class="pane pane-logs hidden" data-pane="logs">
+        <div class="toolbar">
+          <div id="lcLevels" class="chips">
+            <button data-lv="V" class="chip active" type="button">V</button>
+            <button data-lv="D" class="chip" type="button">D</button>
+            <button data-lv="I" class="chip" type="button">I</button>
+            <button data-lv="W" class="chip" type="button">W</button>
+            <button data-lv="E" class="chip" type="button">E</button>
+          </div>
+          <input id="lcFilter" class="input" placeholder="过滤关键词 / tag" spellcheck="false">
+          <button id="lcPause" class="btn small" type="button">暂停</button>
+          <button id="lcClear" class="btn small ghost" type="button">清空</button>
+          <button id="lcDownload" class="btn small ghost" type="button">下载</button>
+          <span id="lcHint" class="dim small"></span>
+        </div>
+        <div id="lcList" class="lc-list"></div>
+      </section>
+    </div>
+  </main>
+</div>
+
+<!-- 截图 -->
+<div id="shotModal" class="modal hidden">
+  <div class="modal-body">
+    <div class="modal-head">
+      <div class="modal-title">
+        <strong id="shotTitle">设备截图</strong>
+        <span id="shotTime" class="dim mono"></span>
+      </div>
+      <label class="chk"><input type="checkbox" id="shotAuto" checked> 自动刷新 2s</label>
+      <button class="icon-btn" id="shotClose" type="button" title="关闭">✕</button>
+    </div>
+    <div class="shot-wrap">
+      <img id="shotImg" alt="设备截图">
+      <pre id="shotText" class="shot-text hidden"></pre>
+      <div id="shotLoading" class="shot-loading">加载中…</div>
+    </div>
+  </div>
+</div>
+
+<!-- 添加设备 -->
+<div id="addModal" class="modal hidden">
+  <div class="modal-body add-body">
+    <div class="modal-head">
+      <div class="modal-title">
+        <strong>添加设备</strong>
+        <span class="dim small mono" id="addAdbPath"></span>
+      </div>
+      <button class="icon-btn" id="addClose" type="button" title="关闭">✕</button>
+    </div>
+
+    <div class="add-tabs" id="addTabs">
+      <button class="add-tab active" data-mode="usb" type="button">USB 连接</button>
+      <button class="add-tab" data-mode="wifi" type="button">无线连接</button>
+    </div>
+
+    <div class="add-pane" data-mode="usb">
+      <ol class="tips">
+        <li>用数据线连接设备，打开「开发者选项 → USB 调试」。</li>
+        <li>设备弹出「允许 USB 调试吗？」时勾选「一律允许」并确定。</li>
+        <li>设备会自动出现在下方列表，点击即可切换。</li>
+      </ol>
+      <div id="addUsbList" class="add-dev-list"></div>
+      <div class="add-foot">
+        <button id="addRescan" class="btn ghost small" type="button">重新扫描</button>
+        <span class="dim small">插拔 USB 后约 1 秒自动刷新</span>
+      </div>
+    </div>
+
+    <div class="add-pane hidden" data-mode="wifi">
+      <form id="addWifiForm" autocomplete="off">
+        <label class="add-label" for="addHost">设备地址</label>
+        <div class="add-row">
+          <input id="addHost" class="input mono" placeholder="192.168.1.66 或 192.168.1.66:5555" autocomplete="off" spellcheck="false">
+          <button id="addConnect" class="btn" type="submit">连接</button>
+        </div>
+      </form>
+      <div id="addRecent" class="add-recent"></div>
+      <div>
+        <div class="add-label">已连接的无线设备</div>
+        <div id="addWifiList" class="add-dev-list"></div>
+      </div>
+      <details class="add-pair">
+        <summary>首次无线连接？Android 11+ 需先配对</summary>
+        <div class="add-row">
+          <input id="pairHost" class="input mono" placeholder="配对 IP:端口" autocomplete="off" spellcheck="false">
+          <input id="pairCode" class="input mono code" placeholder="6 位配对码" maxlength="6" inputmode="numeric" autocomplete="off">
+          <button id="pairBtn" class="btn ghost" type="button">配对</button>
+        </div>
+        <div class="dim small">地址在「开发者选项 → 无线调试 → 使用配对码配对设备」中查看；配对成功后回到上方输入同一 IP 的调试端口连接。</div>
+      </details>
+      <div id="addMsg" class="add-msg"></div>
+    </div>
+  </div>
+</div>
+
+<!-- 确认弹窗 -->
+<div id="confirmModal" class="modal hidden">
+  <div class="modal-body confirm-body">
+    <div class="modal-head">
+      <div class="modal-title"><strong id="confirmTitle">确认操作</strong></div>
+    </div>
+    <p id="confirmText" class="confirm-text"></p>
+    <div class="confirm-foot">
+      <button id="confirmCancel" class="btn ghost" type="button">取消</button>
+      <button id="confirmOk" class="btn danger" type="button">确定</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+<script src="/app.js"></script>
+</body>
+</html>

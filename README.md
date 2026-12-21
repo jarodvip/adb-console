@@ -1,0 +1,154 @@
+# ADB 设备实时监测
+
+一个本地 Web 控制台，通过 `adb` 实时监测 Android 手机 / 电视盒子的运行状态，并提供应用管理与文件管理：
+
+- **概览**：CPU（总占用 + 每核曲线/进度条）、内存、存储分区（含进度条）、网络速率、负载与处理器信息、Top 进程表（点击表头可按 CPU / 内存排序）
+- **添加设备**：侧栏底部「＋ 添加设备」打开弹窗：
+  - USB 页实时列出已插设备及其状态（已授权 / 待授权 / 离线），点「使用」切换，插拔约 1 秒自动刷新，可手动「重新扫描」
+  - 无线页输入 `IP` 或 `IP:端口`（默认 5555）连接；最近连接过地址保存为快捷标签一键重连；Android 11+ 支持在同一弹窗内输入「配对地址 + 6 位配对码」完成 `adb pair`
+  - 无线地址会被记住，重启 adb 或服务启动时自动后台重连（失败时重试）
+- **应用管理**：列出用户/系统应用（`pm list packages -f`），搜索过滤、按包名排序、启动、停止、清除数据、导出 APK、卸载，点击行展开详情（版本、版本号、首次安装时间、权限数等）
+- **文件管理**：浏览目录（`ls -la`）、进入/返回上级、上传（支持拖拽整批文件到页面，带进度提示）、下载、新建文件夹、重命名、删除、按名称/大小/修改时间排序、图片与文本预览（`txt/log/json/xml/...` 直接读取，超过 256KB 截断）
+- 另外保留：实时截图（可 2 秒自动刷新）、电源菜单（唤醒 / 息屏 / 重启 / 关机，危险操作有自定义确认框）、实时 logcat（级别/关键词过滤、暂停、下载，FATAL/ANR 行高亮）、重启 adb
+- **URL 深链**：地址形如 `http://127.0.0.1:8787/#10.10.10.107%3A5555/files`，刷新或分享链接可直接打开指定设备的指定标签页
+- **响应式布局**：≥1100px 侧栏+工作区两栏、概览三列；≤900px 上下堆叠、设备列表横向滑动；≤560px 工具栏/标签自适应，无横向溢出
+
+## 快速开始
+
+```bash
+npm install
+npm start
+```
+
+浏览器打开 <http://127.0.0.1:8787>。
+
+脚本会自动探测 adb 路径（`~/Library/Android/sdk/platform-tools/adb`、`/opt/homebrew/bin/adb` 等），也可以用环境变量指定：
+
+```bash
+ADB_PATH=/path/to/adb npm start
+```
+
+其他环境变量：`PORT`（默认 8787）、`HOST`（默认 127.0.0.1，局域网访问设 `HOST=0.0.0.0`）、`POLL_MS`（默认 3000）、`MAX_UPLOAD`（单文件上传上限，默认 4GB）、`ADBMON_DATA_DIR`（记忆的无线设备存放目录，默认 `./data`）。
+
+> 把 `HOST` 设为 `0.0.0.0` 会让本机 adb 能力暴露给局域网，且无鉴权，仅在受信任网络中使用。
+
+> 8787 端口可能被其他项目占用，如启动时提示 `EADDRINUSE`，用 `PORT=8788 npm start` 换个端口。
+
+## 部署（上线）
+
+要求 Node.js ≥ 18，只依赖 express / ws 两个包，无构建步骤：
+
+```bash
+npm ci --omit=dev
+PORT=8787 HOST=127.0.0.1 npm start
+```
+
+建议用进程管理器守护，去掉 `HOST` 的取值尽量保持回环地址：
+
+```ini
+# /etc/systemd/system/adb-monitor.service
+[Unit]
+Description=ADB 设备控制台
+After=network-online.target
+
+[Service]
+WorkingDirectory=/opt/adb-monitor
+ExecStart=/usr/bin/node server/index.js
+Environment=PORT=8787 HOST=127.0.0.1
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+```
+
+运行中的服务提供：
+
+- `GET /api/health`：健康检查（可接监控/探针）
+- `SIGINT/SIGTERM`：优雅退出，停止轮询、关闭 logcat 子进程与 WebSocket 连接
+- 端口被占用时启动即报错退出，并提示换端口
+- 上传临时文件超过 24 小时会在下次启动时自动清理
+
+数据目录 `./data`（可用 `ADBMON_DATA_DIR` 修改）保存已记住的无线设备，部署时为该目录分配可写权限。
+
+## 无线调试提示
+
+大多数 Android 11+ 可在「开发者选项 → 无线调试」配对，直接在页面「添加设备 → 无线连接 → 首次无线连接？」里填配对地址和配对码即可；老盒子需先在其 Shell 里执行：
+
+```bash
+adb tcpip 5555
+adb connect 192.168.1.66:5555
+```
+
+测试时设备需保持亮屏并已授权本机，未授权设备会显示「未授权」状态。
+
+## HTTP / WebSocket 接口
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/devices` | 当前设备快照列表 |
+| GET | `/api/health` | 健康检查：运行时长、adb 路径/错误、设备数与日志流数 |
+| POST | `/api/connect` | `{"host":"IP 或 IP:5555"}`，`adb connect`，返回设备完整地址 |
+| POST | `/api/pair` | `{"host":"IP:配对端口","code":"123456"}`，`adb pair`（Android 11+） |
+| POST | `/api/scan` | 立即执行一次设备轮询，返回最新快照 |
+| POST | `/api/disconnect` | `{"serial":"..."}` 断开无线设备 |
+| POST | `/api/adb-restart` | `adb kill-server && adb start-server`，随后后台自动重连已记住的无线设备 |
+| GET | `/api/screenshot/:serial` | 截图（PNG） |
+| POST | `/api/devices/:serial/wake` | 发送 `KEYCODE_WAKEUP` 唤醒屏幕 |
+| POST | `/api/devices/:serial/power` | `{"action":"wake\|sleep\|stayon\|stayoff\|reboot\|poweroff"}` 电源控制（`poweroff` 走 `reboot -p`） |
+| GET | `/api/apps/:serial` | 应用列表（用户/系统） |
+| GET | `/api/apps/:serial/detail?pkg=...` | 应用详情 |
+| POST | `/api/apps/:serial/action` | `{"action":"start\|stop\|clear\|uninstall","pkg":"..."}` |
+| GET | `/api/apps/:serial/apk?pkg=...` | 导出 APK（`pm path` + `exec-out cat` 流式下载） |
+| GET | `/api/fs/:serial/list?path=/sdcard` | 目录列表 |
+| GET | `/api/fs/:serial/download?path=...` | 流式下载文件 |
+| PUT | `/api/fs/:serial/upload?dir=...&name=...` | 请求体为文件内容，流式落盘后 `adb push`；超过 `MAX_UPLOAD` 返回 413 |
+| POST | `/api/fs/:serial/mkdir` | `{"path":"/sdcard/NewDir"}` |
+| POST | `/api/fs/:serial/rename` | `{"from":"/sdcard/a.txt","to":"/sdcard/b.txt"}` |
+| POST | `/api/fs/:serial/delete` | `{"paths":["/sdcard/a.txt"]}` |
+
+WebSocket `/ws`：服务端每 `POLL_MS` 推送 `{"type":"snapshot",...}`；`{"type":"logcat:start","serial":"..."}` / `{"type":"logcat:stop","serial":"..."}` 控制 logcat 订阅，日志以 `logcat:lines` 批量推送。
+
+## 实现原理
+
+- `server/monitor.js` 每 `POLL_MS` 执行一次 `adb devices -l`，对在线设备用**一条**合并的 `adb shell` 命令采集 `/proc/stat`、`/proc/meminfo`、`/proc/uptime`、`/proc/net/dev`、`/proc/loadavg`、`df -k`、`ps`，按“快慢分频”刷新电池/温度/IP 等，减少 adb 往返开销。
+- CPU 占用（总/每核）与网络速率基于相邻两次采样的计数差值计算。
+- 设备属性通过 `getprop` 获取，10 分钟缓存；分辨率/密度通过 `wm size`、`wm density` 缓存。
+- 快照经 WebSocket 推送到页面，前端用 canvas 绘制曲线，无需刷新。
+- logcat 每台设备按需启动一个子进程，仅在有人订阅时存活，行数据按 250ms 批量推送。
+- 应用/文件操作全部走 REST；文件上传把请求体流式落盘后再 `adb push`，下载用 `adb exec-out cat` 直接回写响应，避免占用内存。
+- 无线设备地址持久化在 `data/wireless.json`，服务启动和重启 adb 后按 0s / 0.8s / 3s 三轮重试重连。
+- 根路径 `/` 禁止写入/删除，所有 shell 参数做单引号转义，避免注入。
+
+## 目录结构
+
+```
+server/
+  index.js    # HTTP + WebSocket 服务与路由
+  monitor.js  # 设备轮询与指标计算
+  parse.js    # shell 输出解析（含 df / ps / ls / pm / dumpsys package）
+  adb.js      # adb 路径探测与执行
+  logcat.js   # 日志流进程管理
+  apps.js     # 应用列表 / 详情 / 操作 / APK 导出
+  files.js    # 文件浏览 / 上传下载 / 增删改
+  remember.js # 记住无线设备地址（data/wireless.json）
+public/       # 前端页面（原生 JS，无构建）
+test/         # 解析器与无线记忆单元测试：npm test（25 项）
+PROMPTS.md    # 迭代开发用的提示词系统（固定上下文块、模板、路线图）
+```
+
+## 迭代开发
+
+`PROMPTS.md` 提供了循环开发的提示词系统：每轮粘贴「固定上下文块 + 迭代提示词」，按验收标准验收，再用复盘提示词生成下一轮。内含 N1–N10 的现成迭代（列表体验、告警、多设备总览、截图工具、文本编辑、APK 安装、性能与重连、安全加固、主题/PWA、可观测）与每轮都不变的质量闸门。
+
+## 已知限制
+
+已在小米电视（MiTV-ASTP0，Android 9，Intel 4 核，1920×1080，2GB RAM，`10.10.10.107:5555`）上实测：设备监控、应用列表/详情/启动/停止/导出 APK、文件浏览/上传（含拖拽）/下载/预览/新建/重命名/删除、屏幕唤醒、logcat、重启 adb 后自动重连均正常。
+
+- 部分电视盒子固件缺少 `dumpsys power` / 温度传感器输出，对应字段会显示 `--`。
+- Android 9 部分机型 `/proc/loadavg` 无读权限，负载一行显示为空（不影响其他指标）。
+- 少数机型 `screencap` 只能拍到黑帧（如本机测试的小米电视，屏幕实际输出为黑色），属固件限制。
+- 卸载使用 `pm uninstall --user 0`（当前用户），失败时回退普通卸载；系统应用通常无法卸载。
+- 电源菜单：部分电视盒子忽略 `KEYCODE_SLEEP`（发息屏无效）；`KEYCODE_POWER` 类按键可能让设备进入待机并断开 adbd。
+- `adb tcpip 5555` 在部分机型（如本机测试的小米电视）**不跨重启保持**：设备重启后需用 USB 重新执行一次，无线才会恢复。因此远程“重启”后很可能需要接线操作。
+- 远程操作前请确认设备有遥控器，关机后无法从本页面再开机。

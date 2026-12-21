@@ -1,0 +1,458 @@
+'use strict';
+
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const http = require('node:http');
+const express = require('express');
+const { WebSocketServer, WebSocket } = require('ws');
+
+const adb = require('./adb');
+const Monitor = require('./monitor');
+const Logcat = require('./logcat');
+const apps = require('./apps');
+const deviceFiles = require('./files');
+const remember = require('./remember');
+
+const PORT = Number(process.env.PORT || 8787);
+const HOST = process.env.HOST || '127.0.0.1';
+const MAX_UPLOAD = Number(process.env.MAX_UPLOAD || 4 * 1024 ** 3);
+const { firstLine } = adb;
+
+const monitor = new Monitor();
+const logcat = new Logcat(adb.ADB_PATH);
+
+const app = express();
+app.disable('x-powered-by');
+app.use(express.json({ limit: '512kb' }));
+app.use((req, res, next) => {
+  res.set('X-Content-Type-Options', 'nosniff');
+  next();
+});
+app.use(express.static(path.join(__dirname, '..', 'public')));
+
+const STARTED_AT = Date.now();
+
+function getDevice(req, res) {
+  const dev = monitor.devices.get(req.params.serial);
+  if (!dev) {
+    res.status(404).json({ ok: false, message: '设备不存在' });
+    return null;
+  }
+  if (dev.state !== 'device') {
+    res.status(409).json({ ok: false, message: `设备状态：${dev.state}` });
+    return null;
+  }
+  return dev;
+}
+
+function fail(res, err) {
+  const status = err.status || 500;
+  res.status(status).json({ ok: false, message: err.message || firstLine(err) });
+}
+
+/* ---------------- 设备与总览 ---------------- */
+
+app.get('/api/devices', (req, res) => res.json(monitor.snapshot()));
+
+app.get('/api/health', (req, res) => {
+  const devices = [...monitor.devices.values()];
+  res.json({
+    ok: true,
+    uptime: Math.round((Date.now() - STARTED_AT) / 1000),
+    adbPath: adb.ADB_PATH,
+    adbError: monitor.adbError,
+    devices: devices.length,
+    online: devices.filter((d) => d.state === 'device').length,
+    logcatStreams: logcat.streams.size,
+  });
+});
+
+app.post('/api/connect', async (req, res) => {
+  const host = String((req.body && req.body.host) || '').trim();
+  if (!/^[A-Za-z0-9.-]+(:\d{1,5})?$/.test(host)) {
+    return res.status(400).json({ ok: false, message: '地址格式不正确，例如 192.168.1.66:5555' });
+  }
+  const target = host.includes(':') ? host : `${host}:5555`;
+  try {
+    // 个别设备首次 connect 会报 No route to host，重试一次
+    let out = '';
+    for (let i = 0; i < 2; i++) {
+      out = (await adb.text(['connect', target], { timeout: 10000 })).trim();
+      if (/connected/i.test(out)) break;
+      await sleep(600);
+    }
+    const ok = /connected/i.test(out);
+    if (ok) {
+      remember.add(target);
+      monitor.tick().catch(() => {});
+    } else {
+      remember.remove(target);
+    }
+    res.json({
+      ok,
+      target,
+      message: ok ? `已连接 ${target}` : `${out || '连接失败'}，请确认设备在线且已开启网络调试`,
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, message: firstLine(err) });
+  }
+});
+
+/** 重连上次记住的无线设备（服务启动 / adb 重启后） */
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms).unref());
+
+/** 后台重连记住的无线设备，多次尝试（部分设备首次 connect 会报 No route to host） */
+async function reconnectRemembered() {
+  const pending = new Set(remember.list());
+  if (!pending.size) return [];
+  for (const wait of [0, 800, 3000]) {
+    if (wait) await sleep(wait);
+    await Promise.all(
+      [...pending].map(async (target) => {
+        try {
+          await adb.text(['connect', target], { timeout: 8000 });
+          pending.delete(target);
+        } catch {
+          /* 留到下一次尝试 */
+        }
+      }),
+    );
+    if (!pending.size) break;
+  }
+  monitor.tick().catch(() => {});
+  return [...pending];
+}
+
+app.post('/api/pair', async (req, res) => {
+  const host = String((req.body && req.body.host) || '').trim();
+  const code = String((req.body && req.body.code) || '').trim();
+  if (!/^[A-Za-z0-9.-]+:\d{1,5}$/.test(host)) {
+    return res.status(400).json({ ok: false, message: '需要「IP:配对端口」，可在设备「无线调试 → 使用配对码配对设备」中查看' });
+  }
+  if (!/^\d{4,8}$/.test(code)) {
+    return res.status(400).json({ ok: false, message: '配对码应为 6 位数字' });
+  }
+  try {
+    const out = (await adb.text(['pair', host, code], { timeout: 25000 })).trim();
+    res.json({ ok: /paired/i.test(out), message: out || '配对失败，请检查地址与配对码' });
+  } catch (err) {
+    res.status(500).json({ ok: false, message: firstLine(err) });
+  }
+});
+
+app.post('/api/scan', async (req, res) => {
+  try {
+    await monitor.tick();
+    res.json({ ok: true, ...monitor.snapshot() });
+  } catch (err) {
+    res.status(500).json({ ok: false, message: firstLine(err) });
+  }
+});
+
+app.post('/api/disconnect', async (req, res) => {
+  const serial = String((req.body && req.body.serial) || '');
+  if (!serial.includes(':')) {
+    return res.status(400).json({ ok: false, message: '仅支持断开无线连接的设备' });
+  }
+  try {
+    const out = (await adb.text(['disconnect', serial], { timeout: 10000 })).trim();
+    remember.remove(serial);
+    res.json({ ok: true, message: out || `已断开 ${serial}` });
+  } catch (err) {
+    res.status(500).json({ ok: false, message: firstLine(err) });
+  }
+});
+
+app.post('/api/adb-restart', async (req, res) => {
+  try {
+    await adb.text(['kill-server'], { timeout: 10000 });
+    await adb.text(['start-server'], { timeout: 30000 });
+    reconnectRemembered().catch(() => {});
+    res.json({ ok: true, message: 'adb 已重启，正在后台重连无线设备' });
+  } catch (err) {
+    res.status(500).json({ ok: false, message: firstLine(err) });
+  }
+});
+
+app.post('/api/devices/:serial/wake', async (req, res) => {
+  const dev = getDevice(req, res);
+  if (!dev) return;
+  try {
+    await adb.text(['-s', dev.serial, 'shell', 'input keyevent KEYCODE_WAKEUP'], { timeout: 10000 });
+    res.json({ ok: true, message: '已发送唤醒指令' });
+  } catch (err) {
+    fail(res, err);
+  }
+});
+
+const POWER_ACTIONS = {
+  wake: { args: ['shell', 'input keyevent KEYCODE_WAKEUP'], message: '已发送唤醒指令' },
+  sleep: { args: ['shell', 'input keyevent KEYCODE_SLEEP'], message: '已发送息屏指令' },
+  reboot: { args: ['reboot'], message: '已发送重启指令，设备将在约 1 分钟内恢复（无线设备会自动重连）' },
+  poweroff: { args: ['shell', 'reboot -p'], message: '已发送关机指令，部分机型会表现为重启' },
+  stayon: { args: ['shell', 'svc power stayon true'], message: '已开启屏幕常亮' },
+  stayoff: { args: ['shell', 'svc power stayon false'], message: '已关闭屏幕常亮' },
+};
+
+app.post('/api/devices/:serial/power', async (req, res) => {
+  const dev = getDevice(req, res);
+  if (!dev) return;
+  const action = String(req.body?.action || '');
+  const preset = POWER_ACTIONS[action];
+  if (!preset) return res.status(400).json({ ok: false, message: '未知电源操作' });
+  try {
+    await adb.text(['-s', dev.serial, ...preset.args], { timeout: 15000 });
+    res.json({ ok: true, message: preset.message });
+  } catch (err) {
+    fail(res, err);
+  }
+});
+
+app.get('/api/screenshot/:serial', async (req, res) => {
+  const dev = monitor.devices.get(req.params.serial);
+  if (!dev) return res.status(404).json({ ok: false, message: '设备不存在' });
+  if (dev.state !== 'device') return res.status(409).json({ ok: false, message: `设备状态：${dev.state}` });
+  try {
+    const buf = await adb.buffer(['-s', dev.serial, 'exec-out', 'screencap', '-p'], { timeout: 20000 });
+    res.set('Content-Type', 'image/png');
+    res.set('Cache-Control', 'no-store');
+    res.send(buf);
+  } catch (err) {
+    res.status(500).json({ ok: false, message: firstLine(err) });
+  }
+});
+
+/* ---------------- 应用管理 ---------------- */
+
+app.get('/api/apps/:serial', async (req, res) => {
+  const dev = getDevice(req, res);
+  if (!dev) return;
+  try {
+    const packages = await apps.list(dev.serial);
+    res.json({ ok: true, packages });
+  } catch (err) {
+    fail(res, err);
+  }
+});
+
+app.get('/api/apps/:serial/detail', async (req, res) => {
+  const dev = getDevice(req, res);
+  if (!dev) return;
+  try {
+    const pkg = String(req.query.pkg || '');
+    const data = await apps.detail(dev.serial, pkg);
+    res.json({ ok: true, ...data });
+  } catch (err) {
+    fail(res, err);
+  }
+});
+
+app.post('/api/apps/:serial/action', async (req, res) => {
+  const dev = getDevice(req, res);
+  if (!dev) return;
+  const action = String((req.body && req.body.action) || '');
+  const pkg = String((req.body && req.body.pkg) || '');
+  try {
+    const result = await apps.runAction(dev.serial, action, pkg);
+    res.json(result);
+  } catch (err) {
+    fail(res, err);
+  }
+});
+
+app.get('/api/apps/:serial/apk', async (req, res) => {
+  const dev = getDevice(req, res);
+  if (!dev) return;
+  try {
+    const pkg = String(req.query.pkg || '');
+    const apkPath = await apps.apkPath(dev.serial, pkg);
+    await deviceFiles.streamTo(dev.serial, apkPath, res, `${pkg}.apk`);
+  } catch (err) {
+    if (!res.headersSent) fail(res, err);
+    else res.end();
+  }
+});
+
+/* ---------------- 文件管理 ---------------- */
+
+app.get('/api/fs/:serial/list', async (req, res) => {
+  const dev = getDevice(req, res);
+  if (!dev) return;
+  try {
+    const raw = String(req.query.path || '/sdcard');
+    const data = await deviceFiles.list(dev.serial, raw);
+    res.json({ ok: true, ...data });
+  } catch (err) {
+    fail(res, err);
+  }
+});
+
+app.get('/api/fs/:serial/download', async (req, res) => {
+  const dev = getDevice(req, res);
+  if (!dev) return;
+  const target = String(req.query.path || '');
+  if (!target.startsWith('/')) return res.status(400).json({ ok: false, message: '需要绝对路径' });
+  await deviceFiles.streamTo(dev.serial, target, res, target);
+});
+
+app.put('/api/fs/:serial/upload', (req, res) => {
+  const dev = getDevice(req, res);
+  if (!dev) return;
+  const dir = String(req.query.dir || '/sdcard');
+  const name = String(req.query.name || 'upload.bin');
+  const size = Number(req.headers['content-length'] || 0);
+  if (size > MAX_UPLOAD) return res.status(413).json({ ok: false, message: `文件超过 ${Math.round(MAX_UPLOAD / 1024 ** 3)}GB 上限` });
+
+  const tmp = path.join(os.tmpdir(), `adbmon-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  const ws = fs.createWriteStream(tmp);
+  let done = false;
+  const cleanup = () => fs.promises.unlink(tmp).catch(() => {});
+  const abort = () => {
+    if (done) return;
+    done = true;
+    ws.destroy();
+    cleanup();
+    if (!res.headersSent) res.status(500).json({ ok: false, message: '上传中断' });
+  };
+  req.on('aborted', abort);
+  req.on('error', abort);
+  ws.on('error', abort);
+  req.pipe(ws);
+  ws.on('finish', async () => {
+    if (done) return;
+    done = true;
+    try {
+      const result = await deviceFiles.upload(dev.serial, dir, name, tmp);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      fail(res, err);
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+app.post('/api/fs/:serial/mkdir', async (req, res) => {
+  const dev = getDevice(req, res);
+  if (!dev) return;
+  try {
+    res.json(await deviceFiles.mkdir(dev.serial, (req.body && req.body.path) || ''));
+  } catch (err) {
+    fail(res, err);
+  }
+});
+
+app.post('/api/fs/:serial/delete', async (req, res) => {
+  const dev = getDevice(req, res);
+  if (!dev) return;
+  try {
+    res.json(await deviceFiles.remove(dev.serial, (req.body && req.body.paths) || []));
+  } catch (err) {
+    fail(res, err);
+  }
+});
+
+app.post('/api/fs/:serial/rename', async (req, res) => {
+  const dev = getDevice(req, res);
+  if (!dev) return;
+  try {
+    const body = req.body || {};
+    res.json(await deviceFiles.rename(dev.serial, body.from || '', body.to || ''));
+  } catch (err) {
+    fail(res, err);
+  }
+});
+
+/* ---------------- WebSocket ---------------- */
+
+const server = http.createServer(app);
+const wss = new WebSocketServer({ server, path: '/ws' });
+
+function broadcast(obj) {
+  const data = JSON.stringify(obj);
+  for (const client of wss.clients) {
+    if (client.readyState === WebSocket.OPEN) client.send(data);
+  }
+}
+
+monitor.on('snapshot', (snap) => {
+  broadcast(snap);
+  logcat.prune(new Set(snap.devices.map((d) => d.serial)));
+});
+
+wss.on('connection', (ws) => {
+  ws.send(JSON.stringify(monitor.snapshot()));
+  ws.on('message', (raw) => {
+    let msg;
+    try {
+      msg = JSON.parse(String(raw));
+    } catch {
+      return;
+    }
+    if (!msg || typeof msg.type !== 'string') return;
+    if (msg.type === 'logcat:start' && typeof msg.serial === 'string') {
+      const dev = monitor.devices.get(msg.serial);
+      if (!dev) {
+        ws.send(JSON.stringify({ type: 'logcat:status', serial: msg.serial, running: false }));
+      } else {
+        const backlog = logcat.subscribe(ws, msg.serial);
+        ws.send(JSON.stringify({ type: 'logcat:status', serial: msg.serial, running: true }));
+        if (backlog.length) ws.send(JSON.stringify({ type: 'logcat:backlog', serial: msg.serial, lines: backlog }));
+      }
+    } else if (msg.type === 'logcat:stop' && typeof msg.serial === 'string') {
+      logcat.unsubscribe(ws, msg.serial);
+    }
+  });
+  ws.on('close', () => logcat.unsubscribeAll(ws));
+});
+
+/** 清理上次异常退出残留的上传临时文件 */
+function cleanStaleUploads() {
+  const dir = os.tmpdir();
+  fs.readdir(dir, (err, names) => {
+    if (err) return;
+    for (const name of names) {
+      if (!name.startsWith('adbmon-')) continue;
+      const full = path.join(dir, name);
+      fs.stat(full, (e, st) => {
+        if (e) return;
+        if (Date.now() - st.mtimeMs > 24 * 3600 * 1000) fs.unlink(full, () => {});
+      });
+    }
+  });
+}
+
+monitor.start();
+cleanStaleUploads();
+
+server.on('error', (err) => {
+  if (err.code === 'EADDRINUSE') {
+    console.error(`端口 ${PORT} 已被占用，请换个端口：PORT=8788 npm start`);
+    process.exit(1);
+  }
+  throw err;
+});
+
+server.listen(PORT, HOST, () => {
+  console.log(`ADB 设备控制台已启动: http://${HOST}:${PORT}`);
+  console.log(`adb 路径: ${adb.ADB_PATH}`);
+  reconnectRemembered().catch(() => {});
+});
+
+function shutdown() {
+  console.log('\n正在退出…');
+  monitor.stop();
+  for (const serial of [...logcat.streams.keys()]) logcat.close(serial);
+  for (const client of wss.clients) {
+    try {
+      client.terminate();
+    } catch {
+      /* 忽略 */
+    }
+  }
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 1500).unref();
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
