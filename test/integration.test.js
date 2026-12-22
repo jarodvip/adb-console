@@ -529,3 +529,93 @@ describe('多设备（总览墙数据源）', () => {
     assert.equal(new Set(mems).size, SERIALS.length, '每台设备的内存占用应各自独立');
   });
 });
+
+describe('截图接口（在线 / 离线）', () => {
+  let proc;
+  let base;
+  let tmp;
+  let dropFile;
+  let log = '';
+
+  before(async () => {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'adbmon-shot-'));
+    dropFile = path.join(tmp, 'drop.txt');
+    fs.writeFileSync(dropFile, '');
+    const port = await freePort();
+    base = `http://127.0.0.1:${port}`;
+    proc = spawn(process.execPath, ['server/index.js'], {
+      cwd: REPO,
+      env: {
+        ...process.env,
+        HOME: path.join(tmp, 'home'),
+        ADB_PATH: FIXTURE,
+        ADBMON_DATA_DIR: path.join(tmp, 'data'),
+        FAKE_FS_ROOT: path.join(tmp, 'fs'),
+        FAKE_SERIAL: 'FAKE123',
+        FAKE_DROP_FILE: dropFile,
+        PORT: String(port),
+        HOST: '127.0.0.1',
+        POLL_MS: '200',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    proc.stdout.on('data', (d) => (log += d));
+    proc.stderr.on('data', (d) => (log += d));
+
+    try {
+      await until(async () => {
+        if (proc.exitCode != null) throw new Error(`服务提前退出：${log}`);
+        try {
+          const { status, body } = await getJSON(`${base}/api/health`);
+          return status === 200 && body.ok;
+        } catch {
+          return false;
+        }
+      }, 10000, 80);
+    } catch (err) {
+      proc.kill('SIGKILL');
+      throw new Error(`${err.message}\n服务输出：\n${log}`);
+    }
+  });
+
+  after(async () => {
+    if (proc && proc.exitCode == null && proc.signalCode == null) {
+      proc.kill('SIGTERM');
+      await until(() => proc.exitCode != null || proc.signalCode != null, 5000, 50).catch(() => proc.kill('SIGKILL'));
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it('在线时返回 PNG，离线时 409 并带状态文案', async () => {
+    // 等 monitor 采到设备（首次 list 成功后才进 devices map）
+    await until(async () => {
+      try {
+        const { body } = await getJSON(`${base}/api/devices`);
+        return body.devices && body.devices.some((d) => d.serial === 'FAKE123') ? true : null;
+      } catch {
+        return null;
+      }
+    }, 15000, 100);
+
+    // 在线：截图可取
+    const ok = await fetch(`${base}/api/screenshot/FAKE123`);
+    assert.equal(ok.status, 200);
+    assert.equal(ok.headers.get('content-type'), 'image/png');
+
+    // 模拟设备离线（fake-adb 按 drop 文件每轮读取，改完立刻生效）
+    // 离线设备会被 monitor 移出 devices map → 接口回 404；若仍在 map（状态刚变更的一轮内）则 409
+    fs.writeFileSync(dropFile, 'FAKE123 offline');
+    const shotAfter = await until(async () => {
+      try {
+        const r = await fetch(`${base}/api/screenshot/FAKE123`);
+        return [404, 409].includes(r.status) ? r : null;
+      } catch {
+        return null;
+      }
+    }, 15000, 100);
+    assert.ok([404, 409].includes(shotAfter.status), `离线截图应 404/409，实际 ${shotAfter.status}`);
+    const body = await shotAfter.json();
+    assert.equal(body.ok, false);
+    assert.match(body.message, /offline|设备不存在/);
+  });
+});

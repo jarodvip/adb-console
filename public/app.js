@@ -78,7 +78,7 @@
     apps: { serial: null, list: [], query: '', mode: 'user', openDetail: null, sortDir: 1 },
     fs: { serial: null, path: '/sdcard', entries: [], parent: null, name: null, sort: { key: 'name', dir: 1 } },
     logs: { serial: null, paused: false, minWeight: 2, keyword: '', lines: [], rerenderTimer: null },
-    shot: { serial: null, timer: null },
+    shot: { serial: null, timer: null, interval: 2000, lastUrl: null, view: { scale: 1, x: 0, y: 0 } },
     add: { open: false, mode: 'usb', pending: null, pendingTimer: null, hosts: [] },
     procs: [],
     procTotal: null,
@@ -257,6 +257,15 @@
     if (S.add.open) renderAddDevices(snap);
     checkPendingConnect(snap);
 
+    // 截图自动刷新：设备离线时停掉，避免无意义的请求；重连后手动开启
+    if (S.shot.serial && !$('#shotModal').classList.contains('hidden')) {
+      const shotDev = snap.devices.find((d) => d.serial === S.shot.serial);
+      if (!shotDev || shotDev.state !== 'device') {
+        stopShotAuto();
+        $('#shotAuto').checked = false;
+      }
+    }
+
     applyViewMode();
     if (wallVisible()) {
       renderWall(snap);
@@ -422,6 +431,8 @@
   function selectDevice(serial) {
     if (S.wall.active) setWall(false);
     if (S.selected === serial) return;
+    // 切换设备：截图窗口还开着则直接关闭，避免截到别的设备的画面
+    if (!$('#shotModal').classList.contains('hidden')) closeShot();
     S.selected = serial;
     localStorage.setItem('adbmon.serial', serial);
     S.apps = { serial: null, list: [], query: $('#appSearch').value, mode: $('#appFilter').value, openDetail: null, sortDir: S.apps.sortDir || 1 };
@@ -1322,8 +1333,11 @@
     $('#shotTime').textContent = '';
     $('#shotAuto').checked = false;
     $('#shotModal').classList.remove('hidden');
-    clearInterval(S.shot.timer);
+    stopShotAuto();
     S.shot.serial = null;
+    $('#shotError').classList.add('hidden');
+    $('#shotDownload').disabled = true;
+    resetShotView();
     if (isImage(name)) {
       pre.classList.add('hidden');
       img.classList.remove('hidden');
@@ -1489,48 +1503,201 @@
 
   /* ========================= 截图 ========================= */
 
-  function refreshShot() {
+  function resetShotView() {
+    S.shot.view = { scale: 1, x: 0, y: 0 };
+    applyShotView();
+  }
+
+  function applyShotView() {
+    const { scale, x, y } = S.shot.view;
+    $('#shotImg').style.transform = `translate(calc(-50% + ${x}px), calc(-50% + ${y}px)) scale(${scale})`;
+  }
+
+  function stopShotAuto() {
+    clearInterval(S.shot.timer);
+    S.shot.timer = null;
+  }
+
+  function restartShotTimer() {
+    stopShotAuto();
+    S.shot.timer = setInterval(() => {
+      if ($('#shotModal').classList.contains('hidden') || document.hidden) return;
+      if ($('#shotAuto').checked) refreshShot();
+    }, S.shot.interval);
+  }
+
+  function setShotError(text) {
+    const el = $('#shotError');
+    el.textContent = text;
+    el.classList.remove('hidden');
+  }
+
+  // 全黑帧检测：把图缩小到 32x32 取平均亮度，接近 0 时提示（部分 TV 固件 screencap 只能截到黑帧）
+  function checkBlackFrame(url) {
+    const probe = new Image();
+    probe.onload = () => {
+      const c = document.createElement('canvas');
+      c.width = 32;
+      c.height = 32;
+      const ctx = c.getContext('2d');
+      ctx.drawImage(probe, 0, 0, 32, 32);
+      const d = ctx.getImageData(0, 0, 32, 32).data;
+      let sum = 0;
+      for (let i = 0; i < d.length; i += 4) sum += d[i] + d[i + 1] + d[i + 2];
+      const avg = sum / (d.length / 4) / 3;
+      if (avg < 8) setShotError('截到全黑帧（部分 TV 固件限制），可唤醒屏幕 / 切换信号源后再截');
+    };
+    probe.src = url;
+  }
+
+  async function refreshShot() {
     const { serial } = S.shot;
     if (!serial) return;
     const img = $('#shotImg');
     const loading = $('#shotLoading');
-    loading.textContent = '加载中…';
-    loading.classList.remove('hidden');
-    img.src = `/api/screenshot/${encodeURIComponent(serial)}?t=${Date.now()}`;
-    img.onload = () => {
-      loading.classList.add('hidden');
-      $('#shotTime').textContent = new Date().toLocaleTimeString();
-    };
-    img.onerror = () => {
-      loading.textContent = '截图失败（设备可能不支持或已离线）';
+    const first = !S.shot.lastUrl;
+    if (first) {
+      loading.textContent = '加载中…';
       loading.classList.remove('hidden');
-    };
+    }
+    try {
+      const r = await fetch(`/api/screenshot/${encodeURIComponent(serial)}?t=${Date.now()}`);
+      if (!r.ok) {
+        let msg = `HTTP ${r.status}`;
+        try {
+          const j = await r.json();
+          if (j && j.message) msg = j.message;
+        } catch {
+          /* 非 JSON 响应 */
+        }
+        if (r.status === 409) msg = `设备不在线（${msg}），自动刷新已停止`;
+        throw new Error(msg);
+      }
+      const blobUrl = URL.createObjectURL(await r.blob());
+      if (S.shot.lastUrl) URL.revokeObjectURL(S.shot.lastUrl);
+      S.shot.lastUrl = blobUrl;
+      img.classList.remove('hidden');
+      img.src = blobUrl;
+      $('#shotTime').textContent = `更新 ${new Date().toLocaleTimeString()}`;
+      $('#shotError').classList.add('hidden');
+      loading.classList.add('hidden');
+      $('#shotDownload').disabled = false;
+      checkBlackFrame(blobUrl);
+    } catch (err) {
+      // 失败不覆盖上一张成功图：只提示具体原因
+      loading.classList.add('hidden');
+      $('#shotDownload').disabled = !S.shot.lastUrl;
+      if (!S.shot.lastUrl) {
+        img.classList.add('hidden');
+        setShotError(`截图失败：${err.message}`);
+      } else {
+        setShotError(`截图失败：${err.message}（保留上一张成功截图）`);
+      }
+      if (err.message.includes('自动刷新已停止')) {
+        stopShotAuto();
+        $('#shotAuto').checked = false;
+      }
+    }
+  }
+
+  function shotDownload() {
+    if (!S.shot.lastUrl || !S.shot.serial) return;
+    const t = new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    const ts = `${t.getFullYear()}${pad(t.getMonth() + 1)}${pad(t.getDate())}-${pad(t.getHours())}${pad(t.getMinutes())}${pad(t.getSeconds())}`;
+    const a = document.createElement('a');
+    a.href = S.shot.lastUrl;
+    a.download = `${S.shot.serial}_${ts}.png`;
+    a.click();
   }
 
   function openShot() {
     const dev = selectedDev();
     if (!dev) return;
     S.shot.serial = dev.serial;
+    if (S.shot.lastUrl) {
+      URL.revokeObjectURL(S.shot.lastUrl);
+      S.shot.lastUrl = null;
+    }
     $('#shotTitle').textContent = `截图 · ${dev.info?.model || dev.serial}`;
     $('#shotTime').textContent = '';
     $('#shotAuto').checked = true;
+    $('#shotError').classList.add('hidden');
     $('#shotText').classList.add('hidden');
-    $('#shotImg').classList.remove('hidden');
-    $('#shotImg').removeAttribute('src');
+    const img = $('#shotImg');
+    img.classList.remove('hidden');
+    img.removeAttribute('src');
+    $('#shotDownload').disabled = true;
+    resetShotView();
     $('#shotModal').classList.remove('hidden');
+    restartShotTimer();
     refreshShot();
-    clearInterval(S.shot.timer);
-    S.shot.timer = setInterval(() => {
-      if (document.hidden) return;
-      if ($('#shotAuto').checked) refreshShot();
-    }, 2000);
   }
 
   function closeShot() {
     S.shot.serial = null;
-    clearInterval(S.shot.timer);
-    S.shot.timer = null;
+    stopShotAuto();
+    if (S.shot.lastUrl) {
+      URL.revokeObjectURL(S.shot.lastUrl);
+      S.shot.lastUrl = null;
+    }
+    resetShotView();
     $('#shotModal').classList.add('hidden');
+  }
+
+  function shotZoomAt(px, py, factor) {
+    const v = S.shot.view;
+    const ns = Math.min(8, Math.max(0.2, v.scale * factor));
+    const f = ns / v.scale;
+    v.x = px - (px - v.x) * f;
+    v.y = py - (py - v.y) * f;
+    v.scale = ns;
+    applyShotView();
+  }
+
+  function bindShotInteractions() {
+    const wrap = $('#shotWrap');
+    wrap.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      const rect = wrap.getBoundingClientRect();
+      const cx = e.clientX - (rect.left + rect.width / 2);
+      const cy = e.clientY - (rect.top + rect.height / 2);
+      shotZoomAt(cx, cy, e.deltaY < 0 ? 1.15 : 1 / 1.15);
+    }, { passive: false });
+
+    let drag = null;
+    wrap.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      drag = { id: e.pointerId, sx: e.clientX, sy: e.clientY, ox: S.shot.view.x, oy: S.shot.view.y };
+      wrap.setPointerCapture(e.pointerId);
+      wrap.classList.add('dragging');
+    });
+    wrap.addEventListener('pointermove', (e) => {
+      if (!drag || e.pointerId !== drag.id) return;
+      S.shot.view.x = drag.ox + (e.clientX - drag.sx);
+      S.shot.view.y = drag.oy + (e.clientY - drag.sy);
+      applyShotView();
+    });
+    const endDrag = (e) => {
+      if (!drag || e.pointerId !== drag.id) return;
+      drag = null;
+      wrap.classList.remove('dragging');
+    };
+    wrap.addEventListener('pointerup', endDrag);
+    wrap.addEventListener('pointercancel', endDrag);
+    wrap.addEventListener('dblclick', resetShotView);
+
+    $('#shotAuto').addEventListener('change', (e) => {
+      if (e.target.checked) {
+        restartShotTimer();
+        if (S.shot.lastUrl) refreshShot();
+      } else stopShotAuto();
+    });
+    $('#shotInterval').addEventListener('change', (e) => {
+      S.shot.interval = Number(e.target.value) || 2000;
+      if ($('#shotAuto').checked) restartShotTimer();
+    });
+    $('#shotDownload').addEventListener('click', shotDownload);
   }
 
   /* ========================= 设备操作 ========================= */
@@ -1897,6 +2064,7 @@
   $('#shotModal').addEventListener('click', (e) => {
     if (e.target === $('#shotModal')) closeShot();
   });
+  bindShotInteractions();
 
   $('#tabs').addEventListener('click', (e) => {
     const btn = e.target.closest('[data-tab]');

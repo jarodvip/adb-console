@@ -225,14 +225,25 @@
         <strong id="shotTitle">设备截图</strong>
         <span id="shotTime" class="dim mono"></span>
       </div>
-      <label class="chk"><input type="checkbox" id="shotAuto" checked> 自动刷新 2s</label>
+      <label class="chk"><input type="checkbox" id="shotAuto" checked> 自动刷新</label>
+      <select id="shotInterval" class="input select shot-interval" title="自动刷新间隔">
+        <option value="1000">1s</option>
+        <option value="2000" selected>2s</option>
+        <option value="5000">5s</option>
+        <option value="10000">10s</option>
+      </select>
+      <button class="btn ghost shot-dl" id="shotDownload" type="button">下载截图</button>
       <button class="icon-btn" id="shotClose" type="button" title="关闭">✕</button>
     </div>
-    <div class="shot-wrap">
-      <img id="shotImg" alt="设备截图">
+    <div class="shot-wrap" id="shotWrap">
+      <div class="shot-view" id="shotView">
+        <img id="shotImg" alt="设备截图" draggable="false">
+      </div>
       <pre id="shotText" class="shot-text hidden"></pre>
-      <div id="shotLoading" class="shot-loading">加载中…</div>
+      <div id="shotError" class="shot-error hidden"></div>
+      <div id="shotLoading" class="shot-loading hidden"></div>
     </div>
+    <div class="shot-hint dim">滚轮缩放 · 拖拽平移 · 双击复位</div>
   </div>
 </div>
 

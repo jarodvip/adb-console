@@ -26,6 +26,12 @@ const PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
   'base64',
 );
+// FAKE_SHOT_BLACK=1 时 screencap 出一张全黑 PNG（模拟部分 TV 固件只能截到黑帧）
+const PNG_BLACK = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAFoEvQfAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=',
+  'base64',
+);
+const SHOT_BLACK = process.env.FAKE_SHOT_BLACK === '1';
 
 const PKG_APK = {
   'com.android.settings': '/system/app/Settings/Settings.apk',
@@ -315,7 +321,7 @@ function push(local, dest) {
 
 function execOut(cmd) {
   if (/screencap/.test(cmd)) {
-    process.stdout.write(PNG);
+    process.stdout.write(SHOT_BLACK ? PNG_BLACK : PNG);
     return;
   }
   const tokens = tokenize(cmd);
