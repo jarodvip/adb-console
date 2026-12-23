@@ -9,7 +9,7 @@
   - 无线地址会被记住，重启 adb 或服务启动时自动后台重连（失败时重试，仍失败则自动重启一次 adb 再连）
   - 无线连接卡死（`No route to host` / `device not found`，常见于 adb 宿主跑久、电视休眠唤醒后）会自动恢复：连续两次采集失败先 `disconnect` + `connect`，仍不行就重启 adb 宿主并重连，页面右下角会有提示，全程无需手动点「重启 adb」
 - **应用管理**：列出用户/系统应用（`pm list packages -f`），搜索过滤、按包名排序、启动、停止、清除数据、导出 APK、**安装 APK（选文件或直接把 `.apk` 拖进应用页）**、卸载，点击行展开详情（版本、版本号、首次安装时间、权限数等）。安装走 `adb install -r`，覆盖安装保留数据，失败码（签名不一致、空间不足、版本降级、设备策略限制等）会翻译成可读原因
-- **文件管理**：浏览目录（`ls -la`）、进入/返回上级、上传（支持拖拽整批文件到页面，带进度提示）、下载、新建文件夹、重命名、删除、按名称/大小/修改时间排序、图片与文本预览（`txt/log/json/xml/...` 直接读取，超过 256KB 截断）
+- **文件管理**：浏览目录（`ls -la`）、进入/返回上级、上传（支持拖拽整批文件到页面，带总进度与失败列表）、下载、新建文件夹、重命名、删除、按名称/大小/修改时间排序、图片与文本预览（`txt/log/json/xml/...` 直接读取，超过 256KB 截断）、**文本在线编辑（≤256KB，保存前二次确认，自动把原文件备份为 `<name>.bak`）**、**多选批量操作（批量删除、选中文件打包成 zip 下载，合计 ≤200MB）**
 - **多设备总览墙**：点侧栏「总览墙」或按 `W`，把在线/离线的所有设备铺成网格，每块卡片实时显示 CPU（含迷你曲线）、内存、温度、亮屏状态、运行时长、下行速率和该设备的告警摘要，可按 CPU / 内存 / 温度 / 型号排序（选择会记住）；点卡片进入对应设备详情，设备在墙视图下照常轮询，地址栏为 `#wall`，刷新后仍停在总览墙。墙上一台设备也没有时自动回到空状态，未授权/离线设备的卡片会灰显并写出原因和最后在线时间
 - **阈值告警**：CPU / 内存 / 温度超过阈值（`ALERT_CPU` / `ALERT_MEM` / `ALERT_TEMP`，默认 90% / 90% / 80°C）或设备离线、采集失败时，顶栏下出现告警条，侧栏与总览墙上的设备亮黄点；点告警条芯片可跳转到对应设备，「忽略 5 分钟」按告警类型静默，开启桌面通知后系统弹窗提醒（同类告警 10 分钟内只弹一次）
 - 另外保留：实时截图（滚轮缩放 / 拖拽平移 / 双击复位，下载带序列号与时间戳，自动刷新间隔 1/2/5/10s，失败提示具体原因且保留上一张成功图，全黑帧检测提示）、电源菜单（唤醒 / 息屏 / 重启 / 关机，危险操作有自定义确认框）、实时 logcat（级别/关键词过滤、暂停、下载，FATAL/ANR 行高亮）、重启 adb、无线连接自动恢复
@@ -110,6 +110,8 @@ adb connect 192.168.1.66:5555
 | POST | `/api/fs/:serial/mkdir` | `{"path":"/sdcard/NewDir"}` |
 | POST | `/api/fs/:serial/rename` | `{"from":"/sdcard/a.txt","to":"/sdcard/b.txt"}` |
 | POST | `/api/fs/:serial/delete` | `{"paths":["/sdcard/a.txt"]}` |
+| PUT | `/api/fs/:serial/write` | `{"path":"/sdcard/a.txt","content":"...","encoding":"utf8\|base64"}` 在线编辑文本（≤256KB，超限 413），写回前先把原文件备份为 `<name>.bak` |
+| POST | `/api/fs/:serial/zip` | `{"paths":["/sdcard/a.txt","/sdcard/b.txt"]}` 批量打包下载（zip，合计 ≤200MB，超限 413、最多 200 个文件） |
 
 WebSocket `/ws`：服务端每 `POLL_MS` 推送 `{"type":"snapshot",...}`；`{"type":"logcat:start","serial":"..."}` / `{"type":"logcat:stop","serial":"..."}` 控制 logcat 订阅，日志以 `logcat:lines` 批量推送。无线连接自动恢复时额外推送 `{"type":"recover","action":"reconnect|restart","serial":"...","message":"..."}`，前端弹轻提示。
 
@@ -121,6 +123,7 @@ WebSocket `/ws`：服务端每 `POLL_MS` 推送 `{"type":"snapshot",...}`；`{"t
 - 快照经 WebSocket 推送到页面，前端用 canvas 绘制曲线，无需刷新；快照里每台设备带 `alerts`（阈值越线/离线/采集失败），由 `server/alerts.js` 统一计算。
 - logcat 每台设备按需启动一个子进程，仅在有人订阅时存活，行数据按 250ms 批量推送。
 - 应用/文件操作全部走 REST；文件上传与 APK 安装都把请求体流式落盘（含 chunked 的字节数兜底限制），上传后 `adb push`、安装后 `adb install -r`，下载用 `adb exec-out cat` 直接回写响应，避免占用内存。
+- 在线编辑写回前先用 `cp` 在设备上备份 `<name>.bak`，内容写成临时文件后 `adb push` 回原路径；批量下载先用 `stat -c %s` 预检（缺失/超 200MB 在读取任何数据前就报错），再逐个 `exec-out cat` 读取，边读边 `deflateRaw` 压缩丢弃原文，最后按 CRC32 + UTF-8 文件名手写 ZIP 头拼包，不依赖任何第三方 zip 库。
 - 无线设备地址持久化在 `data/wireless.json`，服务启动和重启 adb 后按 0s / 0.8s / 3s 三轮重试重连；三轮都失败则自动重启一次 adb 再试。
 - `server/recover.js` 负责识别“adb 通道卡死”（`No route to host`、`device not found`、`error: closed` 等连接层错误，区别于权限/解析类业务错误）：同一轮故障中连续 2 次失败触发 `disconnect` + `connect`，重连后再累计 2 次失败则 `kill-server` / `start-server` 并重连记住的设备（5 分钟冷却，冷却期内不再重启 adb）。
 - 根路径 `/` 禁止写入/删除，所有 shell 参数做单引号转义，避免注入。
@@ -138,11 +141,11 @@ server/
   adb.js      # adb 路径探测与执行
   logcat.js   # 日志流进程管理
   apps.js     # 应用列表 / 详情 / 操作 / APK 导出与安装
-  files.js    # 文件浏览 / 上传下载 / 增删改
+  files.js    # 文件浏览 / 上传下载 / 增删改 / 在线编辑（.bak 备份） / 批量打包 zip
   remember.js # 记住无线设备地址（data/wireless.json）
 public/       # 前端页面（原生 JS，无构建）
-test/         # npm test（61 项）：解析/记忆/告警/恢复策略/失败码翻译单元测试 + fake-adb 端到端测试
-  fixtures/fake-adb.js  # 测试用的假 adb（含 install、断连模拟与 FAKE_SERIALS 多设备 / FAKE_DROP_FILE 离线模拟、FAKE_SHOT_BLACK 全黑帧模拟），端到端测试无需真实设备
+test/         # npm test（65 项）：解析/记忆/告警/恢复策略/失败码翻译单元测试 + fake-adb 端到端测试
+  fixtures/fake-adb.js  # 测试用的假 adb（含 install、cp 备份、断连模拟与 FAKE_SERIALS 多设备 / FAKE_DROP_FILE 离线模拟、FAKE_SHOT_BLACK 全黑帧模拟），端到端测试无需真实设备
 PROMPTS.md    # 迭代开发用的提示词系统（固定上下文块、模板、路线图）
 ```
 
@@ -152,7 +155,7 @@ PROMPTS.md    # 迭代开发用的提示词系统（固定上下文块、模板�
 
 ## 已知限制
 
-已在小米电视（MiTV-ASTP0，Android 9，Intel 4 核，1920×1080，2GB RAM，`10.10.10.107:5555`）上实测：设备监控、应用列表/详情/启动/停止/导出 APK、文件浏览/上传（含拖拽）/下载/预览/新建/重命名/删除、屏幕唤醒、logcat、重启 adb 后自动重连均正常；APK 安装（含失败码翻译）、连接自动恢复与多设备总览墙由 fake-adb 端到端测试覆盖（总览墙用 `FAKE_SERIALS` 模拟 4 台设备，真机只验证过单台）。
+已在小米电视（MiTV-ASTP0，Android 9，Intel 4 核，1920×1080，2GB RAM，`10.10.10.107:5555`）上实测：设备监控、应用列表/详情/启动/停止/导出 APK、文件浏览/上传（含拖拽）/下载/预览/新建/重命名/删除、屏幕唤醒、logcat、重启 adb 后自动重连均正常；APK 安装（含失败码翻译）、连接自动恢复、多设备总览墙、文本在线编辑（`.bak` 备份）与批量打包 zip 由 fake-adb 端到端测试覆盖（总览墙用 `FAKE_SERIALS` 模拟 4 台设备，真机只验证过单台）。
 
 - 部分电视盒子固件缺少 `dumpsys power` / 温度传感器输出，对应字段会显示 `--`。
 - 设备越多，单轮轮询的 adb 往返越多（每台一次合并 `adb shell` + 定期 `df`/`ps` 等）；设备成规模时把 `POLL_MS` 调大能让总览墙更省 CPU。

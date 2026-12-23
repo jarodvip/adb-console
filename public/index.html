@@ -189,9 +189,14 @@
         </div>
         <div class="table-wrap">
           <table class="table fs-table">
-            <thead><tr><th class="th-sort" data-sort="name">名称</th><th class="th-sort col-size" data-sort="size">大小</th><th class="th-sort col-time" data-sort="mtime">修改时间</th><th class="col-actions"></th></tr></thead>
+            <thead><tr><th class="col-chk"><input type="checkbox" id="fsCheckAll" aria-label="全选"></th><th class="th-sort" data-sort="name">名称</th><th class="th-sort col-size" data-sort="size">大小</th><th class="th-sort col-time" data-sort="mtime">修改时间</th><th class="col-actions"></th></tr></thead>
             <tbody id="fsBody"></tbody>
           </table>
+        </div>
+        <div id="fsBatch" class="fs-batch hidden">
+          <span id="fsBatchInfo" class="dim small"></span>
+          <button class="btn small" id="fsBatchZip" type="button">打包下载 (zip)</button>
+          <button class="btn small danger" id="fsBatchDelete" type="button">批量删除</button>
         </div>
       </section>
 
@@ -244,6 +249,23 @@
       <div id="shotLoading" class="shot-loading hidden"></div>
     </div>
     <div class="shot-hint dim">滚轮缩放 · 拖拽平移 · 双击复位</div>
+  </div>
+</div>
+
+<!-- 文本编辑 -->
+<div id="fsEditModal" class="modal hidden">
+  <div class="modal-body">
+    <div class="modal-head">
+      <div class="modal-title">
+        <strong>编辑文件</strong>
+        <span id="fsEditName" class="dim mono"></span>
+      </div>
+      <button class="icon-btn" id="fsEditCancel" type="button" title="关闭">✕</button>
+    </div>
+    <textarea id="fsEditText" class="fs-edit-text" spellcheck="false"></textarea>
+    <div class="add-foot">
+      <button class="btn" id="fsEditSave" type="button">保存（原文件自动备份为 .bak）</button>
+    </div>
   </div>
 </div>
 

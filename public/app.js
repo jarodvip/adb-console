@@ -66,6 +66,16 @@
     return data;
   }
 
+  /** POST 并把响应体作为 Blob 返回（zip 打包下载用） */
+  async function postBlob(url, body) {
+    const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}) });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(data.message || `HTTP ${res.status}`);
+    }
+    return res.blob();
+  }
+
   /* ========================= 状态 ========================= */
 
   const S = {
@@ -76,7 +86,7 @@
     sidebarEls: new Map(),
     wall: { active: false, tiles: new Map(), seen: new Map(), sort: localStorage.getItem('adbmon.wallsort') || 'cpu' },
     apps: { serial: null, list: [], query: '', mode: 'user', openDetail: null, sortDir: 1 },
-    fs: { serial: null, path: '/sdcard', entries: [], parent: null, name: null, sort: { key: 'name', dir: 1 } },
+    fs: { serial: null, path: '/sdcard', entries: [], parent: null, name: null, sort: { key: 'name', dir: 1 }, selected: new Set(), edit: null },
     logs: { serial: null, paused: false, minWeight: 2, keyword: '', lines: [], rerenderTimer: null },
     shot: { serial: null, timer: null, interval: 2000, lastUrl: null, view: { scale: 1, x: 0, y: 0 } },
     add: { open: false, mode: 'usb', pending: null, pendingTimer: null, hosts: [] },
@@ -1202,12 +1212,12 @@
     $('#fsHint').textContent = '加载中…';
     try {
       const data = await getJSON(`/api/fs/${encodeURIComponent(dev.serial)}/list?path=${encodeURIComponent(path)}`);
-      S.fs = { serial: dev.serial, path: data.path, entries: data.entries, parent: data.parent, name: null, loaded: true, sort: S.fs.sort || { key: 'name', dir: 1 } };
+      S.fs = { ...S.fs, serial: dev.serial, path: data.path, entries: data.entries, parent: data.parent, name: null, loaded: true, sort: S.fs.sort || { key: 'name', dir: 1 } };
       renderFiles();
       $('#fsHint').textContent = `${data.entries.length} 项`;
     } catch (err) {
       $('#fsHint').textContent = '';
-      $('#fsBody').innerHTML = `<tr><td colspan="4" class="err-cell">加载失败：${escapeHtml(err.message)}</td></tr>`;
+      $('#fsBody').innerHTML = `<tr><td colspan="5" class="err-cell">加载失败：${escapeHtml(err.message)}</td></tr>`;
     }
   }
 
@@ -1250,13 +1260,77 @@
     }
   }
 
+  function fsSelected() {
+    // 只保留仍在当前目录里的已选文件（目录不允许批量操作）
+    const names = new Set((S.fs.entries || []).map((e) => e.name));
+    for (const n of [...S.fs.selected]) if (!names.has(n)) S.fs.selected.delete(n);
+    return [...S.fs.selected];
+  }
+
+  function updateFsBatch() {
+    const bar = $('#fsBatch');
+    const sel = fsSelected();
+    const files = (S.fs.entries || []).filter((e) => e.type === 'file' && sel.includes(e.name));
+    const count = files.length;
+    bar.classList.toggle('hidden', count === 0);
+    $('#fsBatchInfo').textContent = `已选 ${count} 个文件（仅文件可打包/批量删除）`;
+    $('#fsCheckAll').checked = count > 0 && files.every((f) => S.fs.selected.has(f.name));
+    $('#fsCheckAll').indeterminate = count > 0 && !$('#fsCheckAll').checked;
+  }
+
+  function fsBatchZip() {
+    const dev = selectedDev();
+    const sel = fsSelected();
+    if (!dev || !sel.length) return;
+    const files = sel.filter((n) => (S.fs.entries || []).find((e) => e.name === n)?.type === 'file');
+    if (!files.length) return;
+    $('#fsHint').textContent = '打包中…';
+    postBlob(`/api/fs/${encodeURIComponent(dev.serial)}/zip`, { paths: files.map((n) => joinPath(S.fs.path, n)) })
+      .then((blob) => {
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        // 无线序列号带 ':'，下载文件名里不合法，统一替换掉
+        a.download = `files_${dev.serial.replace(/[^\w.-]+/g, '_')}.zip`;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+        toast(`已打包 ${files.length} 个文件`);
+        S.fs.selected.clear();
+        renderFiles();
+      })
+      .catch((err) => toast(`打包失败：${err.message}`))
+      .finally(() => $('#fsHint').textContent = `${(S.fs.entries || []).length} 项`);
+  }
+
+  function fsBatchDelete() {
+    const dev = selectedDev();
+    const sel = fsSelected();
+    if (!dev || !sel.length) return;
+    const full = sel.map((n) => joinPath(S.fs.path, n));
+    askConfirm({
+      title: '批量删除确认',
+      text: `将删除 ${full.length} 项：\n${full.slice(0, 20).join('\n')}${full.length > 20 ? `\n… 等共 ${full.length} 项` : ''}\n此操作不可恢复。`,
+      ok: '删除',
+    }).then(async (confirmed) => {
+      if (!confirmed) return;
+      try {
+        const r = await postJSON(`/api/fs/${encodeURIComponent(dev.serial)}/delete`, { paths: full });
+        toast(r.message || `已删除 ${full.length} 项`);
+        S.fs.selected.clear();
+        await loadFiles(S.fs.path);
+      } catch (err) {
+        toast(`批量删除失败：${err.message}`);
+      }
+    });
+  }
+
   function renderFiles() {
     $('#fsPathInput').value = S.fs.path || '/sdcard';
     $('#fsUp').disabled = !S.fs.parent;
     updateSortIndicators();
     const rows = sortedEntries(S.fs.entries || []);
     if (!rows.length) {
-      $('#fsBody').innerHTML = '<tr><td colspan="4" class="dim">空目录</td></tr>';
+      $('#fsBody').innerHTML = '<tr><td colspan="5" class="dim">空目录</td></tr>';
+      updateFsBatch();
       return;
     }
     $('#fsBody').innerHTML = rows
@@ -1264,13 +1338,16 @@
         const icon = e.type === 'dir' ? '📁' : e.type === 'link' ? '🔗' : isImage(e.name) ? '🖼️' : '📄';
         const nameCls = `fs-name ${e.type === 'dir' ? 'dir' : ''} ${e.type === 'link' ? 'is-link' : ''}`;
         const preview = e.type === 'file' && (isImage(e.name) || isTextish(e.name)) ? '<button class="btn small ghost" data-act="preview" type="button">预览</button>' : '';
+        const edit = e.type === 'file' && isTextish(e.name) ? '<button class="btn small ghost" data-act="edit" type="button">编辑</button>' : '';
+        const chk = e.type === 'file' ? `<label class="fs-chk"><input type="checkbox" data-chk="${escapeHtml(e.name)}" ${S.fs.selected.has(e.name) ? 'checked' : ''} aria-label="选择 ${escapeHtml(e.name)}"></label>` : '';
         return `<tr data-name="${escapeHtml(e.name)}" data-type="${e.type}">
+          <td class="col-chk">${chk}</td>
           <td class="cell-name"><span class="fs-ico">${icon}</span><span class="${nameCls}" title="${escapeHtml(e.name)}">${escapeHtml(e.name)}</span>${e.link ? `<span class="fs-link-target">→ ${escapeHtml(e.link)}</span>` : ''}</td>
           <td class="col-size">${e.type === 'dir' ? '—' : fmtBytes(e.size)}</td>
           <td class="col-time">${escapeHtml(e.mtime || '')}</td>
           <td>
             <div class="row-actions">
-              ${preview}
+              ${preview}${edit}
               <button class="btn small ghost" data-act="download" type="button">下载</button>
               <button class="btn small ghost" data-act="rename" type="button">重命名</button>
               <button class="btn small danger" data-act="delete" type="button">删除</button>
@@ -1279,6 +1356,7 @@
         </tr>`;
       })
       .join('');
+    updateFsBatch();
   }
 
   async function fsDelete(name, isDir) {
@@ -1371,15 +1449,95 @@
     }
   }
 
-  function uploadOne(serial, file) {
+  /* ---------------- 文本在线编辑（≤256KB） ---------------- */
+
+  const byteLen = (text) => new Blob([String(text || '')]).size;
+
+  function fsEdit(fullPath) {
+    const dev = selectedDev();
+    if (!dev) return;
+    const name = fullPath.split('/').pop();
+    // 列表里已有大小，先在下载前挡住超限文件
+    const entry = (S.fs.entries || []).find((e) => e.name === name);
+    if (entry && entry.size != null && entry.size > TEXT_PREVIEW_MAX) {
+      toast(`文件 ${fmtBytes(entry.size)} 超过 256KB 上限，不支持在线编辑`);
+      return;
+    }
+    const url = `/api/fs/${encodeURIComponent(dev.serial)}/download?path=${encodeURIComponent(fullPath)}`;
+    S.fs.edit = { serial: dev.serial, path: fullPath };
+    $('#fsEditName').textContent = `${fullPath}（${name}）`;
+    const ta = $('#fsEditText');
+    ta.value = '加载中…';
+    ta.disabled = true;
+    $('#fsEditModal').classList.remove('hidden');
+    fetch(url)
+      .then((r) => (r.ok ? r.text() : Promise.reject(new Error(`HTTP ${r.status}`))))
+      .then((text) => {
+        if (S.fs.edit && S.fs.edit.path !== fullPath) return;
+        ta.value = text || '';
+        ta.disabled = false;
+        if (byteLen(text) > TEXT_PREVIEW_MAX) {
+          $('#fsEditSave').disabled = true;
+          toast(`文件超过 256KB 上限，不支持在线编辑`);
+        } else {
+          $('#fsEditSave').disabled = false;
+        }
+      })
+      .catch((err) => {
+        if (S.fs.edit && S.fs.edit.path !== fullPath) return;
+        ta.disabled = false;
+        ta.value = '';
+        $('#fsEditSave').disabled = true;
+        toast(`无法编辑：${err.message}`);
+      });
+    ta.focus();
+  }
+
+  async function fsEditSave() {
+    const dev = selectedDev();
+    const edit = S.fs.edit;
+    if (!dev || !edit) return;
+    const ta = $('#fsEditText');
+    const bytes = byteLen(ta.value);
+    if (bytes > TEXT_PREVIEW_MAX) {
+      toast(`内容超过 256KB 上限（${fmtBytes(bytes)}），不支持在线编辑`);
+      return;
+    }
+    if (!(await askConfirm({
+      title: '保存确认',
+      text: `将覆盖 ${edit.path}，原文件会自动备份为 ${edit.path.split('/').pop()}.bak。确认保存？`,
+      ok: '保存',
+    }))) {
+      return;
+    }
+    try {
+      const r = await fetch(`/api/fs/${encodeURIComponent(dev.serial)}/write`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ path: edit.path, content: ta.value, encoding: 'utf8' }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok || data.ok === false) throw new Error(data.message || `HTTP ${r.status}`);
+      toast(data.message || '已保存');
+      S.fs.edit = null;
+      $('#fsEditModal').classList.add('hidden');
+      await loadFiles(S.fs.path);
+    } catch (err) {
+      toast(`保存失败：${err.message}`);
+    }
+  }
+
+  function closeFsEdit() {
+    S.fs.edit = null;
+    $('#fsEditModal').classList.add('hidden');
+  }
+
+  function uploadOne(serial, file, onProgress) {
     return new Promise((resolve, reject) => {
       const url = `/api/fs/${encodeURIComponent(serial)}/upload?dir=${encodeURIComponent(S.fs.path)}&name=${encodeURIComponent(file.name)}`;
       const xhr = new XMLHttpRequest();
       xhr.open('PUT', url);
-      xhr.upload.onprogress = (e) => {
-        if (!e.lengthComputable) return;
-        $('#fsHint').textContent = `上传 ${file.name} ${Math.round((e.loaded / e.total) * 100)}%`;
-      };
+      xhr.upload.onprogress = (e) => onProgress && onProgress(e.loaded, e.total);
       xhr.onload = () => {
         let data = {};
         try {
@@ -1399,17 +1557,35 @@
   async function fsUpload(fileList) {
     const dev = selectedDev();
     if (!dev || !fileList.length) return;
-    let done = 0;
-    for (const file of fileList) {
-      $('#fsHint').textContent = `上传 ${file.name}…`;
+    const totalBytes = fileList.reduce((s, f) => s + (f.size || 0), 0);
+    let sent = 0;
+    const failed = [];
+    const show = (pct) => {
+      $('#fsHint').textContent = `上传中 ${Math.round(pct)}%（已完成 ${Math.round((sent / Math.max(1, totalBytes)) * 100)}%）${failed.length ? ` · 失败 ${failed.length}` : ''}`;
+    };
+    for (let i = 0; i < fileList.length; i++) {
+      const file = fileList[i];
+      const size = file.size || 0;
       try {
-        const data = await uploadOne(dev.serial, file);
-        done++;
-        if (fileList.length > 1) toast(`已上传 ${done}/${fileList.length}：${file.name}`);
+        const data = await uploadOne(dev.serial, file, (loaded) => {
+          show(((i + loaded / Math.max(1, size)) / fileList.length) * 100);
+        });
+        sent += size;
+        if (fileList.length > 1) toast(`已上传 ${i + 1}/${fileList.length}：${file.name}`);
         else toast(data.message || '上传完成');
       } catch (err) {
+        failed.push(file.name);
+        sent += size;
+        show(((i + 1) / fileList.length) * 100);
         toast(`上传失败 ${file.name}：${err.message}`);
       }
+    }
+    show(100);
+    if (failed.length) {
+      $('#fsHint').textContent = `上传结束：成功 ${fileList.length - failed.length}，失败 ${failed.length}：${failed.join('、')}`;
+      await new Promise((r) => setTimeout(r, 4000));
+    } else {
+      $('#fsHint').textContent = '';
     }
     await loadFiles(S.fs.path);
   }
@@ -2153,6 +2329,14 @@
   $('#fsPathInput').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') loadFiles(e.target.value.trim());
   });
+  $('#fsCheckAll').addEventListener('change', (e) => {
+    for (const en of S.fs.entries || []) if (en.type === 'file') e.target.checked ? S.fs.selected.add(en.name) : S.fs.selected.delete(en.name);
+    renderFiles();
+  });
+  $('#fsBatchZip').addEventListener('click', fsBatchZip);
+  $('#fsBatchDelete').addEventListener('click', fsBatchDelete);
+  $('#fsEditSave').addEventListener('click', fsEditSave);
+  $('#fsEditCancel').addEventListener('click', closeFsEdit);
 
   document.querySelector('.fs-table thead').addEventListener('click', (e) => {
     const th = e.target.closest('.th-sort');
@@ -2189,6 +2373,14 @@
   });
 
   $('#fsBody').addEventListener('click', (e) => {
+    const chk = e.target.closest('input[data-chk]');
+    if (chk) {
+      const name = chk.dataset.chk;
+      if (chk.checked) S.fs.selected.add(name);
+      else S.fs.selected.delete(name);
+      updateFsBatch();
+      return;
+    }
     const btn = e.target.closest('button[data-act]');
     const tr = e.target.closest('tr[data-name]');
     if (!btn || !tr) return;
@@ -2196,6 +2388,7 @@
     const full = joinPath(S.fs.path, name);
     if (btn.dataset.act === 'download') fsDownload(full);
     else if (btn.dataset.act === 'preview') fsPreview(full);
+    else if (btn.dataset.act === 'edit') fsEdit(full);
     else if (btn.dataset.act === 'delete') fsDelete(name, tr.dataset.type === 'dir');
     else if (btn.dataset.act === 'rename') fsRename(name);
   });

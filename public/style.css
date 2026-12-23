@@ -901,7 +901,37 @@ main { max-width: 1440px; margin: 0 auto; padding: 22px 24px 60px; }
 .fs-name.is-link { color: #8fb8e8; }
 .fs-name.dir { font-weight: 500; }
 .fs-link-target { color: var(--dim); font-size: 11px; margin-left: 7px; font-family: var(--mono); }
-.col-size, .col-time { color: var(--dim); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.col-chk { width: 36px; }
+.fs-chk { display: inline-grid; place-items: center; }
+.fs-chk input { width: 16px; height: 16px; }
+.fs-batch {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 10px 0 0;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: rgba(34, 211, 238, 0.04);
+}
+.fs-batch .btn { height: 28px; font-size: 12px; }
+.fs-edit-text {
+  width: 100%;
+  min-height: 320px;
+  resize: vertical;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.5;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text);
+  box-sizing: border-box;
+}
+@media (max-width: 768px) {
+  .fs-edit-text { min-height: 240px; }
+}
 .col-ver { color: var(--dim); font-family: var(--mono); white-space: nowrap; }
 
 .pane-logs .toolbar { margin: 0 0 10px; }

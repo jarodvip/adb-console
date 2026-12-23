@@ -425,6 +425,31 @@ app.post('/api/fs/:serial/rename', async (req, res) => {
   }
 });
 
+/** 在线编辑文本文件（≤256KB）：写回前自动备份原文件为 .bak */
+app.put('/api/fs/:serial/write', async (req, res) => {
+  const dev = getDevice(req, res);
+  if (!dev) return;
+  try {
+    const body = req.body || {};
+    if (typeof body.path !== 'string' || !body.path.trim()) return res.status(400).json({ ok: false, message: '需要绝对路径' });
+    res.json(await deviceFiles.write(dev.serial, body.path, body.content ?? '', body.encoding));
+  } catch (err) {
+    fail(res, err);
+  }
+});
+
+/** 批量下载：把所选文件打包成 zip 回传（合计 ≤200MB） */
+app.post('/api/fs/:serial/zip', async (req, res) => {
+  const dev = getDevice(req, res);
+  if (!dev) return;
+  try {
+    const body = req.body || {};
+    await deviceFiles.zipAll(dev.serial, Array.isArray(body.paths) ? body.paths : [], res);
+  } catch (err) {
+    fail(res, err);
+  }
+});
+
 /* ---------------- WebSocket ---------------- */
 
 const server = http.createServer(app);

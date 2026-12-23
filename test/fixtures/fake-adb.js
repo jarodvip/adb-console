@@ -287,6 +287,13 @@ function shell(cmd) {
     fs.renameSync(hostPath(from), hostPath(to));
     return '';
   }
+  if (cmd.startsWith('cp ')) {
+    const [, from, to] = tokenize(cmd);
+    if (!fs.existsSync(hostPath(from))) return `cp: ${from}: No such file or directory\n`;
+    fs.mkdirSync(path.dirname(hostPath(to)), { recursive: true });
+    fs.copyFileSync(hostPath(from), hostPath(to));
+    return '';
+  }
   if (cmd.startsWith('pm list packages')) {
     return PACKAGES.map((pkg) => `package:${PKG_APK[pkg]}=${pkg}`).join('\n') + '\n';
   }

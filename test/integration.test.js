@@ -12,6 +12,7 @@ const net = require('node:net');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const zlib = require('node:zlib');
 const WebSocket = require('ws');
 
 const REPO = path.join(__dirname, '..');
@@ -54,6 +55,38 @@ async function getJSON(url, opts) {
 
 function postJSON(url, body) {
   return getJSON(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+}
+
+function putJSON(url, body) {
+  return getJSON(url, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+}
+
+/** 解出 zip 里的全部文件：走中央目录 → local header → (deflateRaw) 解压 */
+function parseZip(buf) {
+  const eocd = buf.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+  assert.ok(eocd > 0, '找不到 zip 的 EOCD');
+  const count = buf.readUInt16LE(eocd + 10);
+  let off = buf.readUInt32LE(eocd + 16);
+  const files = [];
+  for (let i = 0; i < count; i++) {
+    assert.equal(buf.readUInt32LE(off), 0x02014b50, '中央目录签名');
+    const method = buf.readUInt16LE(off + 10);
+    const csize = buf.readUInt32LE(off + 20);
+    const usize = buf.readUInt32LE(off + 24);
+    const nameLen = buf.readUInt16LE(off + 28);
+    const extraLen = buf.readUInt16LE(off + 30);
+    const commentLen = buf.readUInt16LE(off + 32);
+    const lho = buf.readUInt32LE(off + 42);
+    const name = buf.subarray(off + 46, off + 46 + nameLen).toString('utf8');
+    assert.equal(buf.readUInt32LE(lho), 0x04034b50, 'local header 签名');
+    assert.equal(method, 8, 'deflate');
+    const dataStart = lho + 30 + buf.readUInt16LE(lho + 26) + buf.readUInt16LE(lho + 28);
+    const raw = zlib.inflateRawSync(buf.subarray(dataStart, dataStart + csize));
+    assert.equal(raw.length, usize, '解压后大小');
+    files.push({ name, content: raw.toString('utf8') });
+    off += 46 + nameLen + extraLen + commentLen;
+  }
+  return files;
 }
 
 describe('服务端集成（fake adb）', () => {
@@ -214,6 +247,77 @@ describe('服务端集成（fake adb）', () => {
     assert.equal((await getJSON(`${base}/api/fs/NOPE/list`)).status, 404);
     assert.equal((await fetch(`${base}/api/fs/FAKE123/download?path=relative.txt`)).status, 400);
     assert.equal((await getJSON(`${base}/api/fs/FAKE123/list?path=/sdcard/hello.txt`)).status, 404);
+  });
+
+  it('在线编辑：保存文本并自动备份 .bak', async () => {
+    // 新文件：没有可备份的原文件
+    const created = await putJSON(`${base}/api/fs/FAKE123/write`, { path: '/sdcard/edit.txt', content: 'first version\n', encoding: 'utf8' });
+    assert.equal(created.status, 200);
+    assert.equal(created.body.ok, true);
+    assert.equal(created.body.backup, null);
+
+    // 覆盖已有文件：先备份为 .bak
+    const edited = await putJSON(`${base}/api/fs/FAKE123/write`, { path: '/sdcard/edit.txt', content: 'second version\n' });
+    assert.equal(edited.status, 200);
+    assert.equal(edited.body.backup, '/sdcard/edit.txt.bak');
+    assert.match(edited.body.message, /\.bak/);
+
+    const now = await fetch(`${base}/api/fs/FAKE123/download?path=/sdcard/edit.txt`);
+    assert.equal(await now.text(), 'second version\n');
+    const bak = await fetch(`${base}/api/fs/FAKE123/download?path=/sdcard/edit.txt.bak`);
+    assert.equal(await bak.text(), 'first version\n');
+
+    const list = await getJSON(`${base}/api/fs/FAKE123/list?path=/sdcard`);
+    assert.ok(list.body.entries.some((e) => e.name === 'edit.txt.bak'));
+  });
+
+  it('在线编辑：超过 256KB 拒绝且不改动原文件', async () => {
+    const big = 'a'.repeat(256 * 1024 + 1);
+    const r = await putJSON(`${base}/api/fs/FAKE123/write`, { path: '/sdcard/edit.txt', content: big });
+    assert.equal(r.status, 413);
+    assert.match(r.body.message, /256KB/);
+
+    const dl = await fetch(`${base}/api/fs/FAKE123/download?path=/sdcard/edit.txt`);
+    assert.equal(await dl.text(), 'second version\n');
+    assert.equal((await putJSON(`${base}/api/fs/FAKE123/write`, { path: '' })).status, 400);
+  });
+
+  it('批量下载：打包 zip 内容正确', async () => {
+    const dir = path.join(tmp, 'fs', 'sdcard');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'zip-a.txt'), 'alpha\n');
+    fs.writeFileSync(path.join(dir, 'zip-b.txt'), 'beta beta\n');
+
+    const res = await fetch(`${base}/api/fs/FAKE123/zip`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paths: ['/sdcard/zip-a.txt', '/sdcard/zip-b.txt'] }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('content-type'), 'application/zip');
+    assert.match(res.headers.get('content-disposition') || '', /attachment/);
+
+    const files = parseZip(Buffer.from(await res.arrayBuffer()));
+    assert.equal(files.length, 2);
+    const byName = Object.fromEntries(files.map((f) => [f.name, f.content]));
+    assert.equal(byName['sdcard/zip-a.txt'], 'alpha\n');
+    assert.equal(byName['sdcard/zip-b.txt'], 'beta beta\n');
+
+    assert.equal((await postJSON(`${base}/api/fs/FAKE123/zip`, { paths: ['/sdcard/missing-file.bin'] })).status, 400);
+  });
+
+  it('批量下载：合计超过 200MB 拒绝', async () => {
+    const big = path.join(tmp, 'fs', 'sdcard', 'zip-huge.bin');
+    const fd = fs.openSync(big, 'w');
+    fs.ftruncateSync(fd, 201 * 1024 * 1024); // 稀疏文件，瞬间建成
+    fs.closeSync(fd);
+    try {
+      const r = await postJSON(`${base}/api/fs/FAKE123/zip`, { paths: ['/sdcard/zip-huge.bin'] });
+      assert.equal(r.status, 413);
+      assert.match(r.body.message, /200MB/);
+    } finally {
+      fs.unlinkSync(big);
+    }
   });
 
   it('应用列表与详情', async () => {
