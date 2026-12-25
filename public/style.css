@@ -1273,3 +1273,32 @@ main { max-width: 1440px; margin: 0 auto; padding: 22px 24px 60px; }
   .alert-actions { margin-left: 0; width: 100%; }
   .wall-grid { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* ---------------- 鉴权与只读模式 ---------------- */
+
+/* 只读模式：隐藏所有会发 POST/PUT 的入口（服务端仍会 403 兜底） */
+body.readonly [data-act="start"],
+body.readonly [data-act="stop"],
+body.readonly [data-act="edit"],
+body.readonly [data-act="rename"],
+body.readonly [data-act="delete"],
+body.readonly [data-act="clear"],
+body.readonly [data-act="uninstall"],
+body.readonly #fsMkdir,
+body.readonly #fsUploadBtn,
+body.readonly #fsBatch,
+body.readonly #appInstallBtn,
+body.readonly #addDevBtn,
+body.readonly #restartAdbBtn,
+body.readonly .power-wrap,
+body.readonly .col-chk {
+  display: none !important;
+}
+
+#tokenModal .modal-body {
+  max-width: 480px;
+}
+
+#tokenInput {
+  flex: 1;
+}

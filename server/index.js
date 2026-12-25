@@ -14,10 +14,13 @@ const Logcat = require('./logcat');
 const apps = require('./apps');
 const deviceFiles = require('./files');
 const remember = require('./remember');
+const auth = require('./auth');
 
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || '127.0.0.1';
 const MAX_UPLOAD = Number(process.env.MAX_UPLOAD || 4 * 1024 ** 3);
+const AUTH_TOKEN = auth.tokenOf();
+const READONLY = auth.isReadonly();
 const { firstLine } = adb;
 
 const monitor = new Monitor();
@@ -25,12 +28,38 @@ const logcat = new Logcat(adb.ADB_PATH);
 
 const app = express();
 app.disable('x-powered-by');
-app.use(express.json({ limit: '512kb' }));
 app.use((req, res, next) => {
   res.set('X-Content-Type-Options', 'nosniff');
   next();
 });
+// 静态壳不参与鉴权：令牌输入框要靠它加载；设备数据全部走 /api 与 /ws
 app.use(express.static(path.join(__dirname, '..', 'public')));
+
+/** 前端先用它判断是否需要令牌 / 是否只读，所以必须放在鉴权中间件之前 */
+app.get('/api/auth/status', (req, res) => res.json({ ok: true, auth: Boolean(AUTH_TOKEN), readonly: READONLY }));
+
+if (AUTH_TOKEN) {
+  app.use((req, res, next) => {
+    if (!auth.hasValidToken(req, AUTH_TOKEN)) {
+      res.set('WWW-Authenticate', 'Bearer realm="adbmon"');
+      return res.status(401).json({ ok: false, code: 'unauthorized', message: '需要访问令牌：页面会提示输入，或用 Authorization: Bearer <ADBMON_TOKEN>' });
+    }
+    // 用 ?token= 通过认证后顺手下发 cookie，后续图片/下载直链无需再拼 token
+    if (typeof req.query.token === 'string' && req.query.token) {
+      res.set('Set-Cookie', auth.cookieHeader(AUTH_TOKEN));
+    }
+    next();
+  });
+}
+
+if (READONLY) {
+  app.use((req, res, next) => {
+    if (auth.isReadOnlyMethod(req.method)) return next();
+    res.status(403).json({ ok: false, code: 'readonly', message: '只读模式（ADBMON_READONLY=1）：该操作不可用' });
+  });
+}
+
+app.use(express.json({ limit: '512kb' }));
 
 const STARTED_AT = Date.now();
 
@@ -453,7 +482,15 @@ app.post('/api/fs/:serial/zip', async (req, res) => {
 /* ---------------- WebSocket ---------------- */
 
 const server = http.createServer(app);
-const wss = new WebSocketServer({ server, path: '/ws' });
+const wss = new WebSocketServer({
+  server,
+  path: '/ws',
+  // 握手阶段校验 ?token=（或 cookie），失败直接回 401，不建立连接
+  verifyClient: (info, done) => {
+    if (auth.hasValidToken(info.req, AUTH_TOKEN)) return done(true);
+    done(false, 401, 'Unauthorized');
+  },
+});
 
 function broadcast(obj) {
   const data = JSON.stringify(obj);
@@ -527,6 +564,12 @@ server.on('error', (err) => {
 server.listen(PORT, HOST, () => {
   console.log(`ADB 设备控制台已启动: http://${HOST}:${PORT}`);
   console.log(`adb 路径: ${adb.ADB_PATH}`);
+  if (AUTH_TOKEN) console.log('访问令牌: 已开启（ADBMON_TOKEN），HTTP 需 Bearer/cookie，WS 需 ?token=');
+  if (READONLY) console.log('只读模式: 已开启（ADBMON_READONLY=1），所有写操作返回 403');
+  const loopback = /^(127\.|localhost$|::1$)/.test(HOST);
+  if (!loopback && !AUTH_TOKEN) {
+    console.warn(`警告: 正在监听 ${HOST}，局域网内任何人都能访问且未设置令牌；建议用 ADBMON_TOKEN=你的密码 npm start`);
+  }
   reconnectRemembered().catch(() => {});
 });
 

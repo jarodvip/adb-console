@@ -723,3 +723,176 @@ describe('截图接口（在线 / 离线）', () => {
     assert.match(body.message, /offline|设备不存在/);
   });
 });
+
+describe('鉴权与只读模式（ADBMON_TOKEN / ADBMON_READONLY）', () => {
+  const TOKEN = 'e2e-s3cret';
+  const servers = [];
+  let log = '';
+  let baseAuth;
+  let baseRo;
+  let wsBase;
+
+  async function startServer(extraEnv, tag) {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), `adbmon-${tag}-`));
+    const port = await freePort();
+    const base = `http://127.0.0.1:${port}`;
+    const proc = spawn(process.execPath, ['server/index.js'], {
+      cwd: REPO,
+      env: {
+        ...process.env,
+        HOME: path.join(tmp, 'home'),
+        ADB_PATH: FIXTURE,
+        ADBMON_DATA_DIR: path.join(tmp, 'data'),
+        FAKE_FS_ROOT: path.join(tmp, 'fs'),
+        FAKE_SERIAL: 'FAKE123',
+        PORT: String(port),
+        HOST: '127.0.0.1',
+        POLL_MS: '200',
+        ...extraEnv,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    proc.stdout.on('data', (d) => (log += d));
+    proc.stderr.on('data', (d) => (log += d));
+    servers.push({ proc, tmp });
+
+    const bearer = { headers: { authorization: `Bearer ${TOKEN}` } };
+    await until(async () => {
+      if (proc.exitCode != null) throw new Error(`服务提前退出：${log}`);
+      try {
+        const { body } = await getJSON(`${base}/api/auth/status`);
+        return body && body.ok ? body : null;
+      } catch {
+        return null;
+      }
+    }, 10000, 80);
+    // 等 monitor 采到设备，截图/文件接口才有意义
+    await until(async () => {
+      try {
+        const { body } = await getJSON(`${base}/api/devices`, bearer);
+        return body.devices && body.devices.length ? true : null;
+      } catch {
+        return null;
+      }
+    }, 15000, 100);
+    return base;
+  }
+
+  before(async () => {
+    baseAuth = await startServer({ ADBMON_TOKEN: TOKEN }, 'auth');
+    wsBase = baseAuth.replace('http', 'ws');
+    baseRo = await startServer({ ADBMON_TOKEN: TOKEN, ADBMON_READONLY: '1' }, 'ro');
+  });
+
+  after(async () => {
+    for (const { proc, tmp } of servers) {
+      if (proc.exitCode == null && proc.signalCode == null) {
+        proc.kill('SIGTERM');
+        await until(() => proc.exitCode != null || proc.signalCode != null, 5000, 50).catch(() => proc.kill('SIGKILL'));
+      }
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('无令牌 HTTP 401；Bearer、?token= 与 cookie 均可通过', async () => {
+    const st = await getJSON(`${baseAuth}/api/auth/status`);
+    assert.equal(st.status, 200);
+    assert.equal(st.body.auth, true);
+    assert.equal(st.body.readonly, false);
+
+    const no = await getJSON(`${baseAuth}/api/devices`);
+    assert.equal(no.status, 401);
+    assert.equal(no.body.code, 'unauthorized');
+
+    const wrong = await getJSON(`${baseAuth}/api/devices`, { headers: { authorization: 'Bearer nope' } });
+    assert.equal(wrong.status, 401);
+
+    const ok = await getJSON(`${baseAuth}/api/devices`, { headers: { authorization: `Bearer ${TOKEN}` } });
+    assert.equal(ok.status, 200);
+    assert.ok(Array.isArray(ok.body.devices));
+
+    const viaQuery = await fetch(`${baseAuth}/api/devices?token=${encodeURIComponent(TOKEN)}`);
+    assert.equal(viaQuery.status, 200);
+    const setCookie = viaQuery.headers.get('set-cookie') || '';
+    assert.match(setCookie, /adbmon_token=/);
+    assert.match(setCookie, /SameSite=Lax/);
+
+    const viaCookie = await fetch(`${baseAuth}/api/devices`, { headers: { cookie: setCookie.split(';')[0] } });
+    assert.equal(viaCookie.status, 200);
+  });
+
+  it('截图与文件下载接口同样受鉴权保护', async () => {
+    assert.equal((await fetch(`${baseAuth}/api/screenshot/FAKE123`)).status, 401);
+    assert.equal((await fetch(`${baseAuth}/api/fs/FAKE123/download?path=/sdcard/hello.txt`)).status, 401);
+
+    const shot = await fetch(`${baseAuth}/api/screenshot/FAKE123`, { headers: { authorization: `Bearer ${TOKEN}` } });
+    assert.equal(shot.status, 200);
+    assert.equal(shot.headers.get('content-type'), 'image/png');
+
+    const dl = await fetch(`${baseAuth}/api/fs/FAKE123/download?path=/sdcard/hello.txt`, { headers: { authorization: `Bearer ${TOKEN}` } });
+    assert.equal(dl.status, 200);
+  });
+
+  it('WS 握手：无 ?token= 被拒，带令牌收到快照', async () => {
+    const denied = await new Promise((resolve) => {
+      const ws = new WebSocket(`${wsBase}/ws`);
+      ws.on('open', () => resolve('open'));
+      ws.on('unexpected-response', (req, res) => resolve(`status:${res.statusCode}`));
+      ws.on('error', () => resolve('error'));
+      setTimeout(() => resolve('timeout'), 5000);
+    });
+    assert.notEqual(denied, 'open', '无令牌不应建立 WS 连接');
+    assert.notEqual(denied, 'timeout', '无令牌应立刻被拒而不是挂起');
+    assert.match(String(denied), /status:401|error/);
+
+    const ws = new WebSocket(`${wsBase}/ws?token=${encodeURIComponent(TOKEN)}`);
+    const snap = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('WS 快照超时')), 5000);
+      ws.on('message', (raw) => {
+        clearTimeout(timer);
+        resolve(JSON.parse(String(raw)));
+      });
+      ws.on('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+    ws.close();
+    assert.equal(snap.type, 'snapshot');
+    assert.ok(Array.isArray(snap.devices) && snap.devices.length, '带令牌应收到设备快照');
+  });
+
+  it('只读模式：读接口正常，写接口 403 并带「只读模式」提示', async () => {
+    const bearer = { headers: { authorization: `Bearer ${TOKEN}` } };
+    const st = await getJSON(`${baseRo}/api/auth/status`);
+    assert.deepEqual([st.body.auth, st.body.readonly], [true, true]);
+
+    const list = await getJSON(`${baseRo}/api/fs/FAKE123/list?path=/sdcard`, bearer);
+    assert.equal(list.status, 200);
+
+    const del = await getJSON(`${baseRo}/api/fs/FAKE123/delete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...bearer.headers },
+      body: JSON.stringify({ paths: ['/sdcard/hello.txt'] }),
+    });
+    assert.equal(del.status, 403);
+    assert.equal(del.body.code, 'readonly');
+    assert.match(del.body.message, /只读模式/);
+
+    const put = await fetch(`${baseRo}/api/fs/FAKE123/write`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json', ...bearer.headers },
+      body: JSON.stringify({ path: '/sdcard/ro.txt', content: 'x' }),
+    });
+    assert.equal(put.status, 403);
+  });
+
+  it('鉴权优先于只读：无令牌的写操作返回 401 而不是 403', async () => {
+    const r = await fetch(`${baseRo}/api/fs/FAKE123/delete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ paths: ['/sdcard/hello.txt'] }),
+    });
+    assert.equal(r.status, 401);
+  });
+});

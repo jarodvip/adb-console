@@ -24,6 +24,7 @@
     </div>
   </div>
   <div class="actions">
+    <span id="secBadge" class="badge hidden"></span>
     <button id="restartAdbBtn" class="btn ghost" type="button">重启 adb</button>
   </div>
 </header>
@@ -322,6 +323,26 @@
       </details>
       <div id="addMsg" class="add-msg"></div>
     </div>
+  </div>
+</div>
+
+<!-- 访问令牌 -->
+<div id="tokenModal" class="modal hidden">
+  <div class="modal-body confirm-body">
+    <div class="modal-head">
+      <div class="modal-title">
+        <strong>需要访问令牌</strong>
+        <span class="dim small">服务端已设置 ADBMON_TOKEN</span>
+      </div>
+    </div>
+    <form id="tokenForm" autocomplete="off">
+      <div class="add-row">
+        <input id="tokenInput" class="input mono" type="password" placeholder="输入 ADBMON_TOKEN" autocomplete="current-password" spellcheck="false">
+        <button id="tokenBtn" class="btn" type="submit">进入</button>
+      </div>
+    </form>
+    <div id="tokenMsg" class="add-msg"></div>
+    <p class="dim small">令牌只保存在本浏览器 localStorage（adbmon.token）；服务端用 Authorization: Bearer 或 ?token= 校验。</p>
   </div>
 </div>
 

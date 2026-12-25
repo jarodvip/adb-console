@@ -52,28 +52,136 @@
   const isImage = (name) => /\.(png|jpe?g|gif|webp|bmp)$/i.test(name);
   const isTextish = (name) => /\.(txt|log|json|xml|ini|conf|cfg|md|csv|sh|properties|js|css|html|htm|yml|yaml)$/i.test(name) || /^(build\.prop|.*\.rc)$/i.test(name);
 
+  /* ---------------- 访问令牌与只读模式 ---------------- */
+
+  const TOKEN_KEY = 'adbmon.token';
+  let authToken = (() => {
+    try {
+      return localStorage.getItem(TOKEN_KEY) || '';
+    } catch {
+      return '';
+    }
+  })();
+  let wsPaused = false;
+  let unauthorizedShown = false;
+
+  const readonly = () => Boolean(S.security && S.security.readonly);
+
+  /** 只读模式：所有写操作在本地先拦下（服务端同样会 403，这里给即时反馈） */
+  function ensureWritable() {
+    if (!readonly()) return true;
+    toast('只读模式（ADBMON_READONLY=1）：该操作不可用');
+    return false;
+  }
+
+  function authHeaders(extra) {
+    const headers = { ...(extra || {}) };
+    if (authToken) headers.authorization = `Bearer ${authToken}`;
+    return headers;
+  }
+
+  /** 给直链（下载 / img.src）拼 token，兜底 cookie 失效的情况 */
+  function withToken(url) {
+    if (!authToken) return url;
+    return `${url}${url.includes('?') ? '&' : '?'}token=${encodeURIComponent(authToken)}`;
+  }
+
+  function setToken(value) {
+    authToken = value || '';
+    try {
+      if (authToken) localStorage.setItem(TOKEN_KEY, authToken);
+      else localStorage.removeItem(TOKEN_KEY);
+    } catch {
+      /* 忽略隐私模式下的存储失败 */
+    }
+  }
+
+  function handleUnauthorized() {
+    if (unauthorizedShown) return;
+    unauthorizedShown = true;
+    wsPaused = true;
+    try {
+      S.ws && S.ws.close();
+    } catch {
+      /* 忽略 */
+    }
+    showTokenModal(authToken ? '令牌无效或已失效，请重新输入。' : '');
+  }
+
+  /** 统一带鉴权头的 fetch；401 时暂停 WS 并弹令牌框 */
+  async function apiFetch(url, opts = {}) {
+    const res = await fetch(url, { ...opts, headers: authHeaders(opts.headers) });
+    if (res.status === 401) handleUnauthorized();
+    return res;
+  }
+
   async function getJSON(url) {
-    const res = await fetch(url);
+    const res = await apiFetch(url);
     const data = await res.json().catch(() => ({}));
     if (!res.ok || data.ok === false) throw new Error(data.message || `HTTP ${res.status}`);
     return data;
   }
 
-  async function postJSON(url, body) {
-    const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}) });
+  async function sendJSON(method, url, body) {
+    if (!ensureWritable()) throw new Error('只读模式：该操作不可用');
+    const res = await apiFetch(url, { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}) });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || data.ok === false) throw new Error(data.message || `HTTP ${res.status}`);
     return data;
   }
+
+  const postJSON = (url, body) => sendJSON('POST', url, body);
+  const putJSON = (url, body) => sendJSON('PUT', url, body);
 
   /** POST 并把响应体作为 Blob 返回（zip 打包下载用） */
   async function postBlob(url, body) {
-    const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}) });
+    if (!ensureWritable()) throw new Error('只读模式：该操作不可用');
+    const res = await apiFetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}) });
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
       throw new Error(data.message || `HTTP ${res.status}`);
     }
     return res.blob();
+  }
+
+  function showTokenModal(message) {
+    const modal = $('#tokenModal');
+    modal.classList.remove('hidden');
+    $('#tokenMsg').textContent = message || '';
+    $('#tokenInput').value = authToken;
+    setTimeout(() => $('#tokenInput').focus(), 50);
+  }
+
+  async function submitToken(ev) {
+    if (ev) ev.preventDefault();
+    const value = $('#tokenInput').value.trim();
+    if (!value) {
+      $('#tokenMsg').textContent = '请输入访问令牌（服务端启动时设置的 ADBMON_TOKEN）';
+      return;
+    }
+    let r;
+    try {
+      r = await fetch('/api/devices', { headers: { authorization: `Bearer ${value}` } });
+    } catch {
+      $('#tokenMsg').textContent = '网络错误，请稍后重试';
+      return;
+    }
+    if (!r.ok) {
+      $('#tokenMsg').textContent = r.status === 401 ? '令牌不正确' : `验证失败：HTTP ${r.status}`;
+      return;
+    }
+    setToken(value);
+    location.reload();
+  }
+
+  function applySecurity() {
+    const ro = readonly();
+    document.body.classList.toggle('readonly', ro);
+    const badge = $('#secBadge');
+    const label = [S.security.auth ? '令牌鉴权' : '', ro ? '只读模式' : ''].filter(Boolean).join(' · ');
+    badge.textContent = label;
+    badge.classList.toggle('hidden', !label);
+    badge.classList.toggle('warn', ro);
   }
 
   /* ========================= 状态 ========================= */
@@ -96,6 +204,7 @@
     pendingTab: null,
     alertsMuted: new Map(),
     alertNotified: new Map(),
+    security: { auth: false, readonly: false },
   };
 
   const HIST_MAX = 90;
@@ -169,8 +278,11 @@
   let wsEverOpen = false;
 
   function connectWS() {
+    if (wsPaused) return;
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-    const ws = new WebSocket(`${proto}://${location.host}/ws`);
+    // 握手需要 ?token=（鉴权开启时）；cookie 里的令牌服务端同样认
+    const q = authToken ? `?token=${encodeURIComponent(authToken)}` : '';
+    const ws = new WebSocket(`${proto}://${location.host}/ws${q}`);
     S.ws = ws;
 
     ws.onopen = () => {
@@ -187,6 +299,7 @@
       if (reconnected && S.tab === 'files') ensureFiles();
     };
     ws.onclose = () => {
+      if (wsPaused) return; // 等待输入令牌，先别整轮重连
       const delay = Math.min(30000, 1000 * 2 ** wsRetry++);
       setConn(false, `已断开，${Math.round(delay / 1000)}s 后重连…`);
       setTimeout(connectWS, delay);
@@ -1077,10 +1190,12 @@
 
   /** 上传 APK 并让服务器执行 adb install；onProgress(pct) 用于显示上传进度 */
   function uploadAPK(serial, file, onProgress) {
+    if (!ensureWritable()) return Promise.reject(new Error('只读模式：该操作不可用'));
     return new Promise((resolve, reject) => {
       const url = `/api/apps/${encodeURIComponent(serial)}/install?name=${encodeURIComponent(file.name)}`;
       const xhr = new XMLHttpRequest();
       xhr.open('PUT', url);
+      if (authToken) xhr.setRequestHeader('authorization', `Bearer ${authToken}`);
       xhr.upload.onprogress = (e) => {
         if (e.lengthComputable) onProgress(Math.round((e.loaded / e.total) * 100));
       };
@@ -1091,6 +1206,7 @@
         } catch {
           /* 非 JSON 响应 */
         }
+        if (xhr.status === 401) handleUnauthorized();
         if (xhr.status >= 200 && xhr.status < 300 && data.ok !== false) resolve(data);
         else reject(new Error(data.message || `HTTP ${xhr.status}`));
       };
@@ -1394,7 +1510,7 @@
     const dev = selectedDev();
     if (!dev) return;
     const a = document.createElement('a');
-    a.href = `/api/fs/${encodeURIComponent(dev.serial)}/download?path=${encodeURIComponent(fullPath)}`;
+    a.href = withToken(`/api/fs/${encodeURIComponent(dev.serial)}/download?path=${encodeURIComponent(fullPath)}`);
     a.click();
   }
 
@@ -1419,13 +1535,13 @@
     if (isImage(name)) {
       pre.classList.add('hidden');
       img.classList.remove('hidden');
-      img.src = `${url}&t=${Date.now()}`;
+      img.src = `${withToken(url)}&t=${Date.now()}`;
       return;
     }
     img.classList.add('hidden');
     pre.classList.remove('hidden');
     pre.textContent = '加载中…';
-    fetch(url)
+    apiFetch(url)
       .then((r) => (r.ok ? r.text() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((text) => {
         pre.textContent = text.length > TEXT_PREVIEW_MAX ? `${text.slice(0, TEXT_PREVIEW_MAX)}\n\n…（内容过长，已截断；完整文件请下载）` : text || '（空文件）';
@@ -1470,7 +1586,7 @@
     ta.value = '加载中…';
     ta.disabled = true;
     $('#fsEditModal').classList.remove('hidden');
-    fetch(url)
+    apiFetch(url)
       .then((r) => (r.ok ? r.text() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((text) => {
         if (S.fs.edit && S.fs.edit.path !== fullPath) return;
@@ -1511,13 +1627,7 @@
       return;
     }
     try {
-      const r = await fetch(`/api/fs/${encodeURIComponent(dev.serial)}/write`, {
-        method: 'PUT',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ path: edit.path, content: ta.value, encoding: 'utf8' }),
-      });
-      const data = await r.json().catch(() => ({}));
-      if (!r.ok || data.ok === false) throw new Error(data.message || `HTTP ${r.status}`);
+      const data = await putJSON(`/api/fs/${encodeURIComponent(dev.serial)}/write`, { path: edit.path, content: ta.value, encoding: 'utf8' });
       toast(data.message || '已保存');
       S.fs.edit = null;
       $('#fsEditModal').classList.add('hidden');
@@ -1533,10 +1643,12 @@
   }
 
   function uploadOne(serial, file, onProgress) {
+    if (!ensureWritable()) return Promise.reject(new Error('只读模式：该操作不可用'));
     return new Promise((resolve, reject) => {
       const url = `/api/fs/${encodeURIComponent(serial)}/upload?dir=${encodeURIComponent(S.fs.path)}&name=${encodeURIComponent(file.name)}`;
       const xhr = new XMLHttpRequest();
       xhr.open('PUT', url);
+      if (authToken) xhr.setRequestHeader('authorization', `Bearer ${authToken}`);
       xhr.upload.onprogress = (e) => onProgress && onProgress(e.loaded, e.total);
       xhr.onload = () => {
         let data = {};
@@ -1545,6 +1657,7 @@
         } catch {
           /* 非 JSON 响应 */
         }
+        if (xhr.status === 401) handleUnauthorized();
         if (xhr.status >= 200 && xhr.status < 300 && data.ok !== false) resolve(data);
         else reject(new Error(data.message || `HTTP ${xhr.status}`));
       };
@@ -1737,7 +1850,7 @@
       loading.classList.remove('hidden');
     }
     try {
-      const r = await fetch(`/api/screenshot/${encodeURIComponent(serial)}?t=${Date.now()}`);
+      const r = await apiFetch(`/api/screenshot/${encodeURIComponent(serial)}?t=${Date.now()}`);
       if (!r.ok) {
         let msg = `HTTP ${r.status}`;
         try {
@@ -2507,10 +2620,38 @@
     toast(Notification.permission === 'granted' ? '已开启桌面通知，告警出现时会提醒' : '通知未开启，可在浏览器设置中允许');
   });
   updateNotifyBtn();
+  $('#tokenForm').addEventListener('submit', submitToken);
+
+  /**
+   * 启动前读一次安全状态：需要令牌且本地没有（也没有 cookie 兜底）时先弹输入框，
+   * 不弹就直接连 WS。
+   */
+  async function bootSecurity() {
+    try {
+      const r = await fetch('/api/auth/status');
+      if (r.ok) S.security = await r.json();
+    } catch {
+      /* 旧版服务端没有该接口：按无鉴权处理 */
+    }
+    applySecurity();
+    if (!S.security.auth || authToken) return true;
+    try {
+      if ((await fetch('/api/devices')).ok) return true; // 之前 ?token= 下发的 cookie 还有效
+    } catch {
+      /* 忽略 */
+    }
+    showTokenModal('');
+    return false;
+  }
+
   const initial = parseHash();
   if (initial.wall) S.wall.active = true;
   if (initial.serial) S.selected = initial.serial;
   if (initial.tab && initial.tab !== 'overview') S.pendingTab = initial.tab;
   if (S.tab !== 'overview') setTab('overview');
-  connectWS();
+  bootSecurity()
+    .then((ready) => {
+      if (ready) connectWS();
+    })
+    .catch(() => connectWS());
 })();

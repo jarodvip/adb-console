@@ -12,6 +12,7 @@
 - **文件管理**：浏览目录（`ls -la`）、进入/返回上级、上传（支持拖拽整批文件到页面，带总进度与失败列表）、下载、新建文件夹、重命名、删除、按名称/大小/修改时间排序、图片与文本预览（`txt/log/json/xml/...` 直接读取，超过 256KB 截断）、**文本在线编辑（≤256KB，保存前二次确认，自动把原文件备份为 `<name>.bak`）**、**多选批量操作（批量删除、选中文件打包成 zip 下载，合计 ≤200MB）**
 - **多设备总览墙**：点侧栏「总览墙」或按 `W`，把在线/离线的所有设备铺成网格，每块卡片实时显示 CPU（含迷你曲线）、内存、温度、亮屏状态、运行时长、下行速率和该设备的告警摘要，可按 CPU / 内存 / 温度 / 型号排序（选择会记住）；点卡片进入对应设备详情，设备在墙视图下照常轮询，地址栏为 `#wall`，刷新后仍停在总览墙。墙上一台设备也没有时自动回到空状态，未授权/离线设备的卡片会灰显并写出原因和最后在线时间
 - **阈值告警**：CPU / 内存 / 温度超过阈值（`ALERT_CPU` / `ALERT_MEM` / `ALERT_TEMP`，默认 90% / 90% / 80°C）或设备离线、采集失败时，顶栏下出现告警条，侧栏与总览墙上的设备亮黄点；点告警条芯片可跳转到对应设备，「忽略 5 分钟」按告警类型静默，开启桌面通知后系统弹窗提醒（同类告警 10 分钟内只弹一次）
+- **安全加固**：设置 `ADBMON_TOKEN` 后所有 HTTP 接口需 Bearer / cookie / `?token=`，WS 握手需 `/ws?token=`（页面首次打开弹令牌框，本地记住）；`ADBMON_READONLY=1` 只读模式隐藏全部写操作按钮，服务端对所有非 GET 请求返回 403；默认只监听 127.0.0.1，非回环监听且无令牌时启动告警，README 附 nginx 反代示例
 - 另外保留：实时截图（滚轮缩放 / 拖拽平移 / 双击复位，下载带序列号与时间戳，自动刷新间隔 1/2/5/10s，失败提示具体原因且保留上一张成功图，全黑帧检测提示）、电源菜单（唤醒 / 息屏 / 重启 / 关机，危险操作有自定义确认框）、实时 logcat（级别/关键词过滤、暂停、下载，FATAL/ANR 行高亮）、重启 adb、无线连接自动恢复
 - **URL 深链**：地址形如 `http://127.0.0.1:8787/#10.10.10.107%3A5555/files`，刷新或分享链接可直接打开指定设备的指定标签页；`#wall` 对应多设备总览墙（快捷键 `W` 可来回切换，输入框内不拦截）
 - **响应式布局**：≥1100px 侧栏+工作区两栏、概览三列；≤900px 上下堆叠、设备列表横向滑动；≤560px 工具栏/标签自适应，无横向溢出
@@ -31,9 +32,9 @@ npm start
 ADB_PATH=/path/to/adb npm start
 ```
 
-其他环境变量：`PORT`（默认 8787）、`HOST`（默认 127.0.0.1，局域网访问设 `HOST=0.0.0.0`）、`POLL_MS`（默认 3000）、`MAX_UPLOAD`（单文件上传上限，默认 4GB）、`INSTALL_TIMEOUT`（APK 安装超时，默认 180 秒）、`ADBMON_DATA_DIR`（记忆的无线设备存放目录，默认 `./data`）、`ALERT_CPU` / `ALERT_MEM`（默认 90，单位 %）、`ALERT_TEMP`（默认 80，单位 °C），告警阈值只做提醒、不会对设备执行任何操作。
+其他环境变量：`PORT`（默认 8787）、`HOST`（默认 127.0.0.1，局域网访问设 `HOST=0.0.0.0`）、`POLL_MS`（默认 3000）、`MAX_UPLOAD`（单文件上传上限，默认 4GB）、`INSTALL_TIMEOUT`（APK 安装超时，默认 180 秒）、`ADBMON_DATA_DIR`（记忆的无线设备存放目录，默认 `./data`）、`ALERT_CPU` / `ALERT_MEM`（默认 90，单位 %）、`ALERT_TEMP`（默认 80，单位 °C）、`ADBMON_TOKEN`（可选访问令牌，见「安全」）、`ADBMON_READONLY`（设为 `1` 开启只读模式）。告警阈值只做提醒、不会对设备执行任何操作。
 
-> 把 `HOST` 设为 `0.0.0.0` 会让本机 adb 能力暴露给局域网，且无鉴权，仅在受信任网络中使用。
+> 把 `HOST` 设为 `0.0.0.0` 会让本机 adb 能力暴露给局域网；设置 `HOST` 为非回环地址却没设 `ADBMON_TOKEN` 时启动会打印警告。局域网/反代场景建议同时设置令牌（或再叠加只读模式）。
 
 > 8787 端口可能被其他项目占用，如启动时提示 `EADDRINUSE`，用 `PORT=8788 npm start` 换个端口。
 
@@ -74,6 +75,59 @@ WantedBy=multi-user.target
 
 数据目录 `./data`（可用 `ADBMON_DATA_DIR` 修改）保存已记住的无线设备，部署时为该目录分配可写权限。
 
+## 安全（鉴权 / 只读）
+
+### 访问令牌 `ADBMON_TOKEN`
+
+```bash
+ADBMON_TOKEN=please-change-me npm start
+```
+
+- HTTP 接口要求 `Authorization: Bearer <ADBMON_TOKEN>`，或携带鉴权后下发的 cookie；`?token=<ADBMON_TOKEN>` 也接受（用一次即下发 cookie，方便 `<img>` / 下载直链）。
+- WebSocket 握手要求 `/ws?token=<ADBMON_TOKEN>`，未带令牌直接 401 关闭。
+- 截图（`/api/screenshot/...`）和文件下载都走同一中间件，无法绕过。
+- 页面首次打开会弹出输入框，输入后令牌存 `localStorage`（`adbmon.token`），之后所有请求自动带 Bearer。
+- **未设置 `ADBMON_TOKEN` 时没有任何鉴权，行为与之前完全一致。**
+
+### 只读模式 `ADBMON_READONLY=1`
+
+所有 `POST` / `PUT` / `PATCH` / `DELETE` 一律返回 403（`{"ok":false,"code":"readonly"}`，提示「只读模式」），前端同时隐藏安装、上传、删除、重命名、编辑、电源、添加设备等会写设备的按钮。`GET` 接口（快照、截图、下载、详情）不受影响，适合大屏只读展示。令牌与只读可同时开启：先验令牌（401），再判只读（403）。
+
+### nginx 反向代理示例
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name tv.example.internal;
+    ssl_certificate     /etc/nginx/certs/tv.crt;
+    ssl_certificate_key /etc/nginx/certs/tv.key;
+
+    location / {
+        proxy_pass http://127.0.0.1:8787;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+
+        # WebSocket 升级
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 3600s;
+
+        # 上传 APK / 大文件
+        client_max_body_size 6g;
+        proxy_request_buffering off;
+    }
+}
+```
+
+`Authorization`、`Cookie` 和 `?token=` 都会被原样转发，令牌与只读在 Node 侧生效；如需再加一层入口防护，可在 nginx 上叠加 `auth_basic` 或 IP 白名单。
+
+### 其他底线
+
+- 默认只监听 `127.0.0.1`；改 `HOST` 但没有令牌时启动会打印警告。
+- 根路径 `/` 禁止写入/删除；所有 shell 参数单引号转义，避免命令注入。
+- 防点击劫持/嗅探：响应带 `X-Content-Type-Options: nosniff`（反代若需更全，可在 nginx 加 `X-Frame-Options`、HSTS）。
+
 ## 无线调试提示
 
 大多数 Android 11+ 可在「开发者选项 → 无线调试」配对，直接在页面「添加设备 → 无线连接 → 首次无线连接？」里填配对地址和配对码即可；老盒子需先在其 Shell 里执行：
@@ -91,6 +145,7 @@ adb connect 192.168.1.66:5555
 | --- | --- | --- |
 | GET | `/api/devices` | 当前设备快照列表 |
 | GET | `/api/health` | 健康检查：运行时长、adb 路径/错误、设备数/在线数/告警设备数、告警阈值、日志流数 |
+| GET | `/api/auth/status` | `{"auth":bool,"readonly":bool}`，无需令牌，前端据此决定是否弹令牌框 |
 | POST | `/api/connect` | `{"host":"IP 或 IP:5555"}`，`adb connect`，返回设备完整地址 |
 | POST | `/api/pair` | `{"host":"IP:配对端口","code":"123456"}`，`adb pair`（Android 11+） |
 | POST | `/api/scan` | 立即执行一次设备轮询，返回最新快照 |
@@ -113,7 +168,9 @@ adb connect 192.168.1.66:5555
 | PUT | `/api/fs/:serial/write` | `{"path":"/sdcard/a.txt","content":"...","encoding":"utf8\|base64"}` 在线编辑文本（≤256KB，超限 413），写回前先把原文件备份为 `<name>.bak` |
 | POST | `/api/fs/:serial/zip` | `{"paths":["/sdcard/a.txt","/sdcard/b.txt"]}` 批量打包下载（zip，合计 ≤200MB，超限 413、最多 200 个文件） |
 
-WebSocket `/ws`：服务端每 `POLL_MS` 推送 `{"type":"snapshot",...}`；`{"type":"logcat:start","serial":"..."}` / `{"type":"logcat:stop","serial":"..."}` 控制 logcat 订阅，日志以 `logcat:lines` 批量推送。无线连接自动恢复时额外推送 `{"type":"recover","action":"reconnect|restart","serial":"...","message":"..."}`，前端弹轻提示。
+除 `/api/auth/status` 外，设置 `ADBMON_TOKEN` 后所有接口都要求令牌（见「安全」），只读模式下除 `GET`/`HEAD` 外一律 403。
+
+WebSocket `/ws`：服务端每 `POLL_MS` 推送 `{"type":"snapshot",...}`；`{"type":"logcat:start","serial":"..."}` / `{"type":"logcat:stop","serial":"..."}` 控制 logcat 订阅，日志以 `logcat:lines` 批量推送。无线连接自动恢复时额外推送 `{"type":"recover","action":"reconnect|restart","serial":"...","message":"..."}`，前端弹轻提示。开启令牌后握手地址为 `/ws?token=<ADBMON_TOKEN>`。
 
 ## 实现原理
 
@@ -127,6 +184,7 @@ WebSocket `/ws`：服务端每 `POLL_MS` 推送 `{"type":"snapshot",...}`；`{"t
 - 无线设备地址持久化在 `data/wireless.json`，服务启动和重启 adb 后按 0s / 0.8s / 3s 三轮重试重连；三轮都失败则自动重启一次 adb 再试。
 - `server/recover.js` 负责识别“adb 通道卡死”（`No route to host`、`device not found`、`error: closed` 等连接层错误，区别于权限/解析类业务错误）：同一轮故障中连续 2 次失败触发 `disconnect` + `connect`，重连后再累计 2 次失败则 `kill-server` / `start-server` 并重连记住的设备（5 分钟冷却，冷却期内不再重启 adb）。
 - 根路径 `/` 禁止写入/删除，所有 shell 参数做单引号转义，避免注入。
+- 鉴权集中在一个 Express 中间件（`server/auth.js`）：按 `Authorization: Bearer` → `?token=` → cookie 顺序取令牌，`timingSafeEqual` 防时序侧信道；WS 在 `verifyClient` 握手阶段校验，失败回 401 不建连；只读中间件排在鉴权之后，写方法统一 403。
 - 多设备总览墙完全复用同一条 WebSocket 快照：卡片节点按序列号缓存、原地更新（不打乱滚动与交互），迷你 CPU 曲线取设备自己的历史采样；墙视图不额外增加轮询，只是把详情页的渲染换成多卡片渲染。
 
 ## 目录结构
@@ -143,8 +201,9 @@ server/
   apps.js     # 应用列表 / 详情 / 操作 / APK 导出与安装
   files.js    # 文件浏览 / 上传下载 / 增删改 / 在线编辑（.bak 备份） / 批量打包 zip
   remember.js # 记住无线设备地址（data/wireless.json）
+  auth.js     # 可选令牌鉴权（Bearer/?token=/cookie）与只读模式中间件
 public/       # 前端页面（原生 JS，无构建）
-test/         # npm test（65 项）：解析/记忆/告警/恢复策略/失败码翻译单元测试 + fake-adb 端到端测试
+test/         # npm test（76 项）：解析/记忆/告警/恢复策略/失败码翻译/令牌鉴权单元测试 + fake-adb 端到端测试（含鉴权与只读模式）
   fixtures/fake-adb.js  # 测试用的假 adb（含 install、cp 备份、断连模拟与 FAKE_SERIALS 多设备 / FAKE_DROP_FILE 离线模拟、FAKE_SHOT_BLACK 全黑帧模拟），端到端测试无需真实设备
 PROMPTS.md    # 迭代开发用的提示词系统（固定上下文块、模板、路线图）
 ```
