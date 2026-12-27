@@ -5,6 +5,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const zlib = require('node:zlib');
+const { promisify } = require('node:util');
+const deflateRaw = promisify(zlib.deflateRaw);
 const posix = require('node:path').posix;
 const adb = require('./adb');
 const P = require('./parse');
@@ -15,10 +17,18 @@ const ZIP_MAX_FILES = 200;
 
 const quote = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
 
-/** 规整为绝对路径并消解 . / .. */
+/**
+ * 规整为绝对路径并消解 . / ..
+ * 空路径直接报错——以前这里默认成 /sdcard，导致 delete {"paths":[""]} 会 rm -rf /sdcard。
+ * 需要默认值的调用方（list / upload）自己传兜底路径。
+ */
 function normalizePath(raw) {
   let s = String(raw == null ? '' : raw).trim();
-  if (!s) s = '/sdcard';
+  if (!s) {
+    const err = new Error('路径不能为空');
+    err.status = 400;
+    throw err;
+  }
   if (!s.startsWith('/')) s = '/' + s;
   const parts = [];
   for (const seg of s.split('/')) {
@@ -39,9 +49,12 @@ function assertWritable(rawPath) {
   return p;
 }
 
+/** 写操作的文件数上限：与 zip 一致，避免超长 shell 命令（argument list too long）与部分完成 */
+const FILE_OP_MAX = 200;
+
 /** 列出目录内容 */
 async function list(serial, rawPath) {
-  const dir = normalizePath(rawPath);
+  const dir = normalizePath(rawPath || '/sdcard');
   // 末尾加 /，否则 /sdcard 这类符号链接只会列出链接本身
   const target = dir === '/' ? '/' : `${dir}/`;
   const out = await adb.text(['-s', serial, 'shell', `ls -la ${quote(target)} 2>&1`], { timeout: 20000 });
@@ -62,44 +75,77 @@ async function list(serial, rawPath) {
 
 /** 把设备文件流式写到 res（下载 / 导出 APK） */
 function streamTo(serial, devicePath, res, downloadName) {
-  return new Promise((resolve, reject) => {
+  return new Promise((resolve) => {
     // exec-out 会自己拼装/转义参数，这里把整条命令作为单个参数传入（否则路径被二次引号包住）
     const child = spawn(adb.ADB_PATH, ['-s', serial, 'exec-out', `cat ${quote(devicePath)}`], { stdio: ['ignore', 'pipe', 'pipe'] });
-    let started = false;
     let stderr = '';
-    child.stdout.once('data', () => {
-      started = true;
-    });
-    child.stdout.pipe(res);
-    child.stderr.on('data', (d) => {
-      stderr += String(d);
-    });
-    child.on('error', (err) => {
-      if (!res.headersSent) res.status(500).json({ ok: false, message: adb.firstLine(err) });
-      else res.end();
+    let bytes = 0;
+    let done = false;
+    let idleTimer = null;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(idleTimer);
       resolve();
-    });
-    child.on('close', (code) => {
-      if (!started) {
-        const message = stderr.trim() || `读取失败 (exit ${code})`;
-        if (!res.headersSent) res.status(500).json({ ok: false, message });
-        else res.end();
+    };
+    /**
+     * 失败再也不能伪装成“200 + 空文件”：
+     * 未发响应头 → 回 JSON 错误；已发头（中途断开）→ 直接销毁连接，让客户端感知截断。
+     */
+    const fail = (message) => {
+      if (done) return;
+      if (!res.headersSent) {
+        // 清掉已经暂存的文件响应头，否则 json 会带着 octet-stream/attachment 发出去
+        res.removeHeader('Content-Type');
+        res.removeHeader('Content-Disposition');
+        res.status(500).json({ ok: false, message });
+      } else {
+        res.destroy();
       }
-      resolve();
-    });
-    res.on('close', () => {
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        /* 忽略 */
-      }
-      resolve();
-    });
+      finish();
+    };
+    const armIdle = () => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          /* 忽略 */
+        }
+        fail('读取超时（30 秒没有数据）');
+      }, 30000);
+    };
     if (downloadName) {
       const name = posix.basename(downloadName);
       res.set('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(name)}`);
     }
     res.set('Content-Type', 'application/octet-stream');
+    child.stdout.on('data', (d) => {
+      bytes += d.length;
+      armIdle();
+    });
+    // 不交给 pipe 结束响应：是否成功要等子进程退出码，否则 cat 失败也会先发出 200 空头
+    child.stdout.pipe(res, { end: false });
+    child.stderr.on('data', (d) => {
+      stderr += String(d);
+    });
+    child.on('error', (err) => fail(adb.firstLine(err)));
+    child.on('close', (code) => {
+      if (done) return;
+      if (code !== 0) return fail(stderr.trim() || `读取失败 (exit ${code})`);
+      res.end();
+      finish();
+    });
+    res.on('close', () => {
+      if (done) return;
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        /* 忽略 */
+      }
+      finish();
+    });
+    armIdle();
   });
 }
 
@@ -114,6 +160,11 @@ async function remove(serial, rawPaths) {
   const paths = (Array.isArray(rawPaths) ? rawPaths : [rawPaths]).map(assertWritable);
   if (!paths.length) {
     const err = new Error('未选择文件');
+    err.status = 400;
+    throw err;
+  }
+  if (paths.length > FILE_OP_MAX) {
+    const err = new Error(`一次最多操作 ${FILE_OP_MAX} 个文件`);
     err.status = 400;
     throw err;
   }
@@ -132,7 +183,7 @@ async function rename(serial, fromRaw, toRaw) {
 
 /** 把本地临时文件推到设备 */
 async function upload(serial, dirRaw, fileName, localTemp) {
-  const dir = normalizePath(dirRaw);
+  const dir = normalizePath(dirRaw || '/sdcard');
   const name = posix.basename(String(fileName || 'upload.bin').replace(/\\/g, '/'));
   if (!name || name === '.' || name === '..') {
     const err = new Error('文件名不合法');
@@ -255,9 +306,45 @@ async function zipAll(serial, rawPaths, res) {
     }
   }
 
-  // 逐个拉取，每读完一个文件立即压缩并丢弃原始内容，降低峰值内存
-  const entries = [];
+  // 逐条“拉取 → 异步压缩 → 立即写响应”：
+  // 不再整包攒在内存里 concat 两次，也不再用同步 deflateRawSync 阻塞事件循环。
+  const { time, date } = dosStamp();
+  res.set('Content-Type', 'application/zip');
+  res.set(
+    'Content-Disposition',
+    `attachment; filename*=UTF-8''${encodeURIComponent(`files_${Date.now()}.zip`)}`,
+  );
+  res.set('X-Zip-Total', String(total));
+  res.set('X-Zip-Files', String(paths.length));
+
+  let closed = false;
+  res.on('close', () => {
+    closed = true;
+  });
+  const writeChunk = (buf) =>
+    new Promise((resolve, reject) => {
+      if (closed) return reject(Object.assign(new Error('客户端已断开'), { status: 499 }));
+      if (res.write(buf)) return resolve();
+      const cleanup = () => {
+        res.off('drain', onDrain);
+        res.off('close', onClose);
+      };
+      const onDrain = () => {
+        cleanup();
+        resolve();
+      };
+      const onClose = () => {
+        cleanup();
+        reject(Object.assign(new Error('客户端已断开'), { status: 499 }));
+      };
+      res.once('drain', onDrain);
+      res.once('close', onClose);
+    });
+
+  const cdParts = [];
+  let offset = 0;
   for (const p of paths) {
+    if (closed) break;
     let buf;
     try {
       buf = await adb.buffer(['-s', serial, 'exec-out', `cat ${quote(p)}`], { timeout: 300000, maxBuffer: ZIP_MAX + 1024 * 1024 });
@@ -266,21 +353,9 @@ async function zipAll(serial, rawPaths, res) {
       e.status = 400;
       throw e;
     }
-    entries.push({
-      name: p.replace(/^\//, ''),
-      data: zlib.deflateRawSync(buf, { level: 6 }),
-      usize: buf.length,
-      crc: crc32(buf),
-    });
-  }
-
-  const { time, date } = dosStamp();
-  const localParts = [];
-  const cdParts = [];
-  let offset = 0;
-  for (const e of entries) {
-    const name = Buffer.from(e.name, 'utf8');
-    const { data, crc } = e;
+    const data = await deflateRaw(buf, { level: 6 });
+    const crc = crc32(buf);
+    const name = Buffer.from(p.replace(/^\//, ''), 'utf8');
     const lh = Buffer.alloc(30);
     lh.writeUInt32LE(0x04034b50, 0);
     lh.writeUInt16LE(20, 4); // version needed
@@ -290,11 +365,9 @@ async function zipAll(serial, rawPaths, res) {
     lh.writeUInt16LE(date, 12);
     lh.writeUInt32LE(crc, 14);
     lh.writeUInt32LE(data.length, 18);
-    lh.writeUInt32LE(e.usize, 22);
+    lh.writeUInt32LE(buf.length, 22);
     lh.writeUInt16LE(name.length, 26);
     lh.writeUInt16LE(0, 28);
-    const section = Buffer.concat([lh, name, data]);
-    localParts.push(section);
 
     const cd = Buffer.alloc(46);
     cd.writeUInt32LE(0x02014b50, 0);
@@ -306,7 +379,7 @@ async function zipAll(serial, rawPaths, res) {
     cd.writeUInt16LE(date, 14);
     cd.writeUInt32LE(crc, 16);
     cd.writeUInt32LE(data.length, 20);
-    cd.writeUInt32LE(e.usize, 24);
+    cd.writeUInt32LE(buf.length, 24);
     cd.writeUInt16LE(name.length, 28);
     cd.writeUInt16LE(0, 30); // extra len
     cd.writeUInt16LE(0, 32); // comment len
@@ -315,7 +388,13 @@ async function zipAll(serial, rawPaths, res) {
     cd.writeUInt32LE(0, 38); // external attrs
     cd.writeUInt32LE(offset, 42);
     cdParts.push(Buffer.concat([cd, name]));
-    offset += section.length;
+
+    await writeChunk(Buffer.concat([lh, name, data]));
+    offset += 30 + name.length + data.length;
+  }
+  if (closed) {
+    // 客户端中途断开：抛给路由层统一收尾，避免继续读设备文件
+    throw Object.assign(new Error('客户端已断开'), { status: 499 });
   }
 
   const cdStart = offset;
@@ -324,20 +403,13 @@ async function zipAll(serial, rawPaths, res) {
   eocd.writeUInt32LE(0x06054b50, 0);
   eocd.writeUInt16LE(0, 4);
   eocd.writeUInt16LE(0, 6);
-  eocd.writeUInt16LE(entries.length, 8);
-  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt16LE(paths.length, 8);
+  eocd.writeUInt16LE(paths.length, 10);
   eocd.writeUInt32LE(cdBuffer.length, 12);
   eocd.writeUInt32LE(cdStart, 16);
   eocd.writeUInt16LE(0, 20);
-
-  res.set('Content-Type', 'application/zip');
-  res.set(
-    'Content-Disposition',
-    `attachment; filename*=UTF-8''${encodeURIComponent(`files_${Date.now()}.zip`)}`,
-  );
-  res.set('X-Zip-Total', String(total));
-  res.set('X-Zip-Files', String(entries.length));
-  res.end(Buffer.concat([...localParts, cdBuffer, eocd]));
+  await writeChunk(Buffer.concat([cdBuffer, eocd]));
+  res.end();
 }
 
 module.exports = { normalizePath, list, streamTo, mkdir, remove, rename, upload, write, zipAll };

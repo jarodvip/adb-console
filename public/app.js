@@ -49,6 +49,24 @@
     toastTimer = setTimeout(() => t.classList.remove('show'), 2800);
   }
 
+  /** localStorage 在隐私模式 / 禁用第三方存储时会直接抛异常 */
+  function lsGet(key) {
+    try {
+      return localStorage.getItem(key);
+    } catch {
+      return null;
+    }
+  }
+
+  function lsSet(key, value) {
+    try {
+      if (value == null) localStorage.removeItem(key);
+      else localStorage.setItem(key, value);
+    } catch {
+      /* 忽略 */
+    }
+  }
+
   const isImage = (name) => /\.(png|jpe?g|gif|webp|bmp)$/i.test(name);
   const isTextish = (name) => /\.(txt|log|json|xml|ini|conf|cfg|md|csv|sh|properties|js|css|html|htm|yml|yaml)$/i.test(name) || /^(build\.prop|.*\.rc)$/i.test(name);
 
@@ -184,19 +202,69 @@
     badge.classList.toggle('warn', ro);
   }
 
+  /* ---------------- 主题（深/浅色，CSS 变量驱动） ---------------- */
+
+  const THEME_KEY = 'adbmon.theme';
+  const THEME_ICON = { auto: '🌓', dark: '🌙', light: '☀️' };
+  const THEME_NAME = { auto: '跟随系统', dark: '深色', light: '浅色' };
+  const THEME_META = { dark: '#0b1220', light: '#eef2f8' };
+
+  function cssVar(name, fallback) {
+    const v = getComputedStyle(document.documentElement).getPropertyValue(name);
+    return (v || '').trim() || fallback;
+  }
+
+  function themeMode() {
+    try {
+      return localStorage.getItem(THEME_KEY) || 'auto';
+    } catch {
+      return 'auto';
+    }
+  }
+
+  const resolvedTheme = () => (document.documentElement.dataset.theme === 'light' ? 'light' : 'dark');
+
+  function redrawForTheme() {
+    redrawCharts();
+    if (wallVisible()) renderWall(S.snap);
+  }
+
+  function applyTheme(mode, opts = {}) {
+    if (!['auto', 'dark', 'light'].includes(mode)) mode = 'auto';
+    try {
+      localStorage.setItem(THEME_KEY, mode);
+    } catch {
+      /* 忽略隐私模式下的存储失败 */
+    }
+    const mq = window.matchMedia ? matchMedia('(prefers-color-scheme: light)') : null;
+    const theme = mode === 'auto' ? (mq && mq.matches ? 'light' : 'dark') : mode;
+    const prev = resolvedTheme();
+    document.documentElement.dataset.theme = theme;
+    document.documentElement.dataset.themeMode = mode;
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', THEME_META[theme]);
+    const btn = $('#themeBtn');
+    if (btn) {
+      btn.textContent = THEME_ICON[mode];
+      btn.title = `主题：${THEME_NAME[mode]}${mode === 'auto' ? `（当前${THEME_NAME[theme]}）` : ''}（点击切换）`;
+    }
+    if (prev !== theme) redrawForTheme();
+    if (!opts.silent) toast(`主题：${THEME_NAME[mode]}${mode === 'auto' ? `（跟随系统 → ${THEME_NAME[theme]}）` : ''}`);
+  }
+
   /* ========================= 状态 ========================= */
 
   const S = {
     snap: null,
-    selected: localStorage.getItem('adbmon.serial') || null,
+    selected: lsGet('adbmon.serial') || null,
     tab: 'overview',
     history: new Map(), // serial -> { cpu: [], mem: [], rx: [], tx: [] }
     sidebarEls: new Map(),
-    wall: { active: false, tiles: new Map(), seen: new Map(), sort: localStorage.getItem('adbmon.wallsort') || 'cpu' },
+    wall: { active: false, tiles: new Map(), seen: new Map(), sort: lsGet('adbmon.wallsort') || 'cpu' },
     apps: { serial: null, list: [], query: '', mode: 'user', openDetail: null, sortDir: 1 },
     fs: { serial: null, path: '/sdcard', entries: [], parent: null, name: null, sort: { key: 'name', dir: 1 }, selected: new Set(), edit: null },
     logs: { serial: null, paused: false, minWeight: 2, keyword: '', lines: [], rerenderTimer: null },
-    shot: { serial: null, timer: null, interval: 2000, lastUrl: null, view: { scale: 1, x: 0, y: 0 } },
+    shot: { serial: null, timer: null, interval: 2000, lastUrl: null, seq: 0, view: { scale: 1, x: 0, y: 0 } },
     add: { open: false, mode: 'usb', pending: null, pendingTimer: null, hosts: [] },
     procs: [],
     procTotal: null,
@@ -248,7 +316,7 @@
   function saveRecentHost(host) {
     if (!host) return;
     S.add.hosts = [host, ...S.add.hosts.filter((h) => h !== host)].slice(0, 5);
-    localStorage.setItem(RECENT_KEY, JSON.stringify(S.add.hosts));
+    lsSet(RECENT_KEY, JSON.stringify(S.add.hosts));
     renderRecentHosts();
   }
 
@@ -333,12 +401,15 @@
         onSnapshot(msg);
         break;
       case 'logcat:backlog':
+        // 重连后会重新收到 backlog：整段替换，避免与本地已有行重复
+        if (msg.serial === S.logs.serial) lcBacklog(msg.lines || []);
+        break;
       case 'logcat:lines':
         if (msg.serial === S.logs.serial) lcAppend(msg.lines || []);
         break;
       case 'logcat:status':
         if (msg.serial !== S.logs.serial) break;
-        $('#lcHint').textContent = msg.running ? '实时输出中' : '日志流已结束';
+        $('#lcHint').textContent = msg.running ? '实时输出中' : msg.error ? `日志流中断：${msg.error}` : '日志流已结束';
         break;
       case 'recover':
         // 服务端发现 adb 通道卡死并自动重启/重连，给个轻提示
@@ -423,8 +494,7 @@
     if (S.selected && serials.includes(S.selected)) return;
     const first = snap.devices.find((d) => d.state === 'device') || snap.devices[0];
     S.selected = first ? first.serial : null;
-    if (S.selected) localStorage.setItem('adbmon.serial', S.selected);
-    else localStorage.removeItem('adbmon.serial');
+    lsSet('adbmon.serial', S.selected);
   }
 
   /* ========================= 侧栏 ========================= */
@@ -464,7 +534,7 @@
       el.querySelector('.mini').innerHTML =
         dev.state === 'device'
           ? `<span>CPU <b>${m.cpu != null ? m.cpu.toFixed(0) + '%' : '—'}</b></span><span>内存 <b>${m.mem ? m.mem.percent.toFixed(0) + '%' : '—'}</b></span>`
-          : `<span>${dev.state === 'unauthorized' ? '未授权' : '离线'}</span>`;
+          : `<span>${stateText(dev.state)}</span>`;
       el.querySelector('.kick').classList.toggle('hidden', !dev.serial.includes(':') || dev.state !== 'device');
       list.appendChild(el);
     }
@@ -554,10 +624,11 @@
   function selectDevice(serial) {
     if (S.wall.active) setWall(false);
     if (S.selected === serial) return;
-    // 切换设备：截图窗口还开着则直接关闭，避免截到别的设备的画面
+    // 切换设备：截图窗口 / 文本编辑器还开着则直接关闭，避免操作落到别的设备上
     if (!$('#shotModal').classList.contains('hidden')) closeShot();
+    if (!$('#fsEditModal').classList.contains('hidden')) closeFsEdit();
     S.selected = serial;
-    localStorage.setItem('adbmon.serial', serial);
+    lsSet('adbmon.serial', serial);
     S.apps = { serial: null, list: [], query: $('#appSearch').value, mode: $('#appFilter').value, openDetail: null, sortDir: S.apps.sortDir || 1 };
     S.fs = { serial: null, path: '/sdcard', entries: [], parent: null, name: null, sort: S.fs.sort || { key: 'name', dir: 1 } };
     leaveLogs();
@@ -633,7 +704,8 @@
     syncHash();
   }
 
-  const BADGE_TEXT = { device: '在线', unauthorized: '未授权', offline: '离线' };
+  const BADGE_TEXT = { device: '在线', unauthorized: '未授权', unknown: '未知', offline: '离线' };
+  const stateText = (state) => BADGE_TEXT[state] || '离线';
 
   function wallTile(dev) {
     const el = document.createElement('button');
@@ -685,7 +757,7 @@
     t.dot.className = `dot ${online ? (alerts.length ? 'warn' : 'on') : ''}`;
     t.name.textContent = dev.info?.model || dev.serial;
     t.serial.textContent = dev.serial;
-    t.badge.textContent = BADGE_TEXT[dev.state] || '离线';
+    t.badge.textContent = stateText(dev.state);
     t.badge.className = `w-badge badge ${online ? (hasError ? 'warn' : 'ok') : 'warn'}`;
 
     const m = dev.metrics || {};
@@ -696,7 +768,7 @@
     t.mem.textContent = memPct != null ? `${Math.round(memPct)}%` : '—';
     t.bar.style.width = `${memPct != null ? memPct : 0}%`;
     t.bar.classList.toggle('hot', memPct != null && memPct > 90);
-    drawSpark(t.spark, online ? historyOf(dev.serial).cpu : [], cpu != null && cpu > 85 ? '#f87171' : COLORS.cpu);
+    drawSpark(t.spark, online ? historyOf(dev.serial).cpu : [], cpu != null && cpu > 85 ? palette().red : COLORS.cpu);
 
     const foot = [];
     if (online) {
@@ -727,7 +799,7 @@
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, W, H);
 
-    ctx.strokeStyle = 'rgba(148,163,184,0.14)';
+    ctx.strokeStyle = palette().grid;
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(0, H - 0.5);
@@ -798,16 +870,17 @@
     const grid = $('#wallGrid');
     const devices = sortWallDevices(snap.devices || []);
     const active = new Set();
-    for (const dev of devices) {
+    devices.forEach((dev, i) => {
       active.add(dev.serial);
       let t = S.wall.tiles.get(dev.serial);
       if (!t) {
         t = wallTile(dev);
         S.wall.tiles.set(dev.serial, t);
       }
-      grid.appendChild(t.el);
+      // 排序时只移动位置变化的卡片，避免每次快照都把全部 tile 从 DOM 里摘了再插一遍
+      if (grid.children[i] !== t.el) grid.insertBefore(t.el, grid.children[i] || null);
       updateWallTile(t, dev);
-    }
+    });
     for (const [serial, t] of [...S.wall.tiles]) {
       if (active.has(serial)) continue;
       t.el.remove();
@@ -871,7 +944,7 @@
     if (info.ip) parts.push(info.ip);
     $('#devMeta').textContent = parts.join(' · ') || '—';
     const badge = $('#devBadge');
-    badge.textContent = dev.state === 'device' ? '在线' : dev.state === 'unauthorized' ? '未授权' : '离线';
+    badge.textContent = stateText(dev.state);
     badge.className = `badge ${dev.state === 'device' ? 'ok' : 'warn'}`;
   }
 
@@ -896,7 +969,44 @@
 
   /* ========================= 图表 ========================= */
 
-  const COLORS = { cpu: '#22d3ee', mem: '#a78bfa', rx: '#34d399', tx: '#fbbf24' };
+  // 图表颜色跟随主题：每次绘制时从 CSS 变量取当前值
+  // getComputedStyle 每帧都读一次很贵：按 data-theme 缓存一份调色板，切换主题时自动失效
+  let paletteCache = { theme: '', values: null };
+  function palette() {
+    const theme = resolvedTheme();
+    if (!paletteCache.values || paletteCache.theme !== theme) {
+      paletteCache = {
+        theme,
+        values: {
+          cpu: cssVar('--accent', '#22d3ee'),
+          mem: cssVar('--violet', '#a78bfa'),
+          rx: cssVar('--green', '#34d399'),
+          tx: cssVar('--amber', '#fbbf24'),
+          red: cssVar('--red', '#f87171'),
+          grid: cssVar('--chart-grid', 'rgba(148,163,184,0.14)'),
+          grid2: cssVar('--chart-grid2', 'rgba(148,163,184,0.13)'),
+          label: cssVar('--chart-label', 'rgba(142,160,184,0.85)'),
+          labelDim: cssVar('--chart-label-dim', 'rgba(142,160,184,0.65)'),
+        },
+      };
+    }
+    return paletteCache.values;
+  }
+
+  const COLORS = {
+    get cpu() {
+      return palette().cpu;
+    },
+    get mem() {
+      return palette().mem;
+    },
+    get rx() {
+      return palette().rx;
+    },
+    get tx() {
+      return palette().tx;
+    },
+  };
 
   function niceMax(v) {
     if (!v || v <= 0) return 1024;
@@ -933,13 +1043,13 @@
     for (let i = 0; i <= steps; i++) {
       const frac = i / steps;
       const y = pad.t + plotH * (1 - frac);
-      ctx.strokeStyle = 'rgba(148,163,184,0.13)';
+      ctx.strokeStyle = palette().grid2;
       ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.moveTo(pad.l, y + 0.5);
       ctx.lineTo(W - pad.r, y + 0.5);
       ctx.stroke();
-      ctx.fillStyle = 'rgba(142,160,184,0.85)';
+      ctx.fillStyle = palette().label;
       ctx.fillText(yFmt(max * frac), pad.l - 8 * dpr, y);
     }
 
@@ -975,7 +1085,7 @@
       }
     }
 
-    ctx.fillStyle = 'rgba(142,160,184,0.65)';
+    ctx.fillStyle = palette().labelDim;
     ctx.textAlign = 'left';
     ctx.fillText(`${HIST_MAX} 个采样点前`, pad.l, H - 8 * dpr);
     ctx.textAlign = 'right';
@@ -1126,18 +1236,22 @@
   async function ensureApps(force) {
     const dev = selectedDev();
     if (!dev) return;
-    if (!force && S.apps.serial === dev.serial && S.apps.list.length) {
+    const serial = dev.serial;
+    if (!force && S.apps.serial === serial && S.apps.list.length) {
       renderApps();
       return;
     }
-    S.apps.serial = dev.serial;
+    S.apps.serial = serial;
     $('#appsHint').textContent = '加载中…';
     $('#appsBody').innerHTML = '<tr><td colspan="3" class="dim">加载中…</td></tr>';
     try {
-      const data = await getJSON(`/api/apps/${encodeURIComponent(dev.serial)}`);
+      const data = await getJSON(`/api/apps/${encodeURIComponent(serial)}`);
+      // 请求期间切换了设备：丢弃过期结果，否则会把 A 的应用列表画到 B 上
+      if (S.selected !== serial || S.apps.serial !== serial) return;
       S.apps.list = data.packages || [];
       renderApps();
     } catch (err) {
+      if (S.selected !== serial || S.apps.serial !== serial) return;
       $('#appsBody').innerHTML = `<tr><td colspan="3" class="err-cell">加载失败：${escapeHtml(err.message)}</td></tr>`;
       $('#appsHint').textContent = '';
     }
@@ -1325,13 +1439,17 @@
   async function loadFiles(path) {
     const dev = selectedDev();
     if (!dev) return;
+    const serial = dev.serial;
     $('#fsHint').textContent = '加载中…';
     try {
-      const data = await getJSON(`/api/fs/${encodeURIComponent(dev.serial)}/list?path=${encodeURIComponent(path)}`);
-      S.fs = { ...S.fs, serial: dev.serial, path: data.path, entries: data.entries, parent: data.parent, name: null, loaded: true, sort: S.fs.sort || { key: 'name', dir: 1 } };
+      const data = await getJSON(`/api/fs/${encodeURIComponent(serial)}/list?path=${encodeURIComponent(path)}`);
+      // 请求期间切换了设备 / 目录：丢弃过期结果
+      if (S.selected !== serial) return;
+      S.fs = { ...S.fs, serial, path: data.path, entries: data.entries, parent: data.parent, name: null, loaded: true, sort: S.fs.sort || { key: 'name', dir: 1 } };
       renderFiles();
       $('#fsHint').textContent = `${data.entries.length} 项`;
     } catch (err) {
+      if (S.selected !== serial) return;
       $('#fsHint').textContent = '';
       $('#fsBody').innerHTML = `<tr><td colspan="5" class="err-cell">加载失败：${escapeHtml(err.message)}</td></tr>`;
     }
@@ -1456,7 +1574,7 @@
         const preview = e.type === 'file' && (isImage(e.name) || isTextish(e.name)) ? '<button class="btn small ghost" data-act="preview" type="button">预览</button>' : '';
         const edit = e.type === 'file' && isTextish(e.name) ? '<button class="btn small ghost" data-act="edit" type="button">编辑</button>' : '';
         const chk = e.type === 'file' ? `<label class="fs-chk"><input type="checkbox" data-chk="${escapeHtml(e.name)}" ${S.fs.selected.has(e.name) ? 'checked' : ''} aria-label="选择 ${escapeHtml(e.name)}"></label>` : '';
-        return `<tr data-name="${escapeHtml(e.name)}" data-type="${e.type}">
+        return `<tr data-name="${escapeHtml(e.name)}" data-type="${escapeHtml(e.type)}">
           <td class="col-chk">${chk}</td>
           <td class="cell-name"><span class="fs-ico">${icon}</span><span class="${nameCls}" title="${escapeHtml(e.name)}">${escapeHtml(e.name)}</span>${e.link ? `<span class="fs-link-target">→ ${escapeHtml(e.link)}</span>` : ''}</td>
           <td class="col-size">${e.type === 'dir' ? '—' : fmtBytes(e.size)}</td>
@@ -1529,24 +1647,37 @@
     $('#shotModal').classList.remove('hidden');
     stopShotAuto();
     S.shot.serial = null;
+    S.shot.seq++;
     $('#shotError').classList.add('hidden');
     $('#shotDownload').disabled = true;
     resetShotView();
+    const wrap = $('#shotWrap');
     if (isImage(name)) {
+      wrap.classList.remove('text-mode');
       pre.classList.add('hidden');
       img.classList.remove('hidden');
       img.src = `${withToken(url)}&t=${Date.now()}`;
       return;
     }
+    wrap.classList.add('text-mode');
     img.classList.add('hidden');
     pre.classList.remove('hidden');
+    // 列表里已有大小：超限文件直接提示，不再把整个文件拉下来再截断
+    const entry = (S.fs.entries || []).find((e) => e.name === name);
+    if (entry && entry.size != null && entry.size > TEXT_PREVIEW_MAX) {
+      pre.textContent = `文件 ${fmtBytes(entry.size)} 超过 256KB，不支持在线预览，请下载查看`;
+      return;
+    }
+    const seq = ++S.shot.seq;
     pre.textContent = '加载中…';
     apiFetch(url)
       .then((r) => (r.ok ? r.text() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((text) => {
+        if (seq !== S.shot.seq) return;
         pre.textContent = text.length > TEXT_PREVIEW_MAX ? `${text.slice(0, TEXT_PREVIEW_MAX)}\n\n…（内容过长，已截断；完整文件请下载）` : text || '（空文件）';
       })
       .catch((err) => {
+        if (seq !== S.shot.seq) return;
         pre.textContent = `无法预览：${err.message}\n（二进制文件请下载查看）`;
       });
   }
@@ -1585,11 +1716,12 @@
     const ta = $('#fsEditText');
     ta.value = '加载中…';
     ta.disabled = true;
+    $('#fsEditSave').disabled = true;
     $('#fsEditModal').classList.remove('hidden');
     apiFetch(url)
       .then((r) => (r.ok ? r.text() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((text) => {
-        if (S.fs.edit && S.fs.edit.path !== fullPath) return;
+        if (!S.fs.edit || S.fs.edit.path !== fullPath || S.fs.edit.serial !== dev.serial) return;
         ta.value = text || '';
         ta.disabled = false;
         if (byteLen(text) > TEXT_PREVIEW_MAX) {
@@ -1600,7 +1732,7 @@
         }
       })
       .catch((err) => {
-        if (S.fs.edit && S.fs.edit.path !== fullPath) return;
+        if (!S.fs.edit || S.fs.edit.path !== fullPath || S.fs.edit.serial !== dev.serial) return;
         ta.disabled = false;
         ta.value = '';
         $('#fsEditSave').disabled = true;
@@ -1613,7 +1745,17 @@
     const dev = selectedDev();
     const edit = S.fs.edit;
     if (!dev || !edit) return;
+    if (edit.serial !== dev.serial) {
+      closeFsEdit();
+      toast('设备已切换，请重新打开文件');
+      return;
+    }
     const ta = $('#fsEditText');
+    // 还没加载完（textarea 里是占位文字）时绝不能保存，否则会用“加载中…”覆盖原文件
+    if (ta.disabled || ta.value === '加载中…') {
+      toast('文件尚未加载完成，请稍候');
+      return;
+    }
     const bytes = byteLen(ta.value);
     if (bytes > TEXT_PREVIEW_MAX) {
       toast(`内容超过 256KB 上限（${fmtBytes(bytes)}），不支持在线编辑`);
@@ -1740,30 +1882,39 @@
 
   function lcAppend(lines) {
     if (!lines || !lines.length || !S.logs.serial) return;
+    for (const line of lines) S.logs.lines.push(line);
+    if (S.logs.lines.length > MAX_LINES) S.logs.lines.splice(0, S.logs.lines.length - MAX_LINES);
+    // 暂停时只收数据不建 DOM，点“继续”后一次性重建
+    if (S.logs.paused) return;
     const list = $('#lcList');
     const nearBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 90;
     const frag = document.createDocumentFragment();
-    for (const line of lines) {
-      S.logs.lines.push(line);
+    for (const line of lines.slice(-MAX_LINES)) {
       const p = lcParse(line);
       if (lcMatch(p)) frag.appendChild(lcLineEl(p));
     }
-    if (S.logs.lines.length > MAX_LINES) S.logs.lines.splice(0, S.logs.lines.length - MAX_LINES);
     list.appendChild(frag);
     while (list.childElementCount > MAX_DOM) list.firstElementChild.remove();
-    if (!S.logs.paused && nearBottom) list.scrollTop = list.scrollHeight;
+    if (nearBottom) list.scrollTop = list.scrollHeight;
   }
 
   function lcRerender() {
+    if (!S.logs.serial) return;
     const list = $('#lcList');
     list.textContent = '';
     const frag = document.createDocumentFragment();
-    for (const line of S.logs.lines.slice(-6000)) {
+    // 只重建最后 MAX_DOM 行，否则日志多时一次 rerender 会把浏览器卡住
+    for (const line of S.logs.lines.slice(-MAX_DOM)) {
       const p = lcParse(line);
       if (lcMatch(p)) frag.appendChild(lcLineEl(p));
     }
     list.appendChild(frag);
     list.scrollTop = list.scrollHeight;
+  }
+
+  function lcBacklog(lines) {
+    S.logs.lines = (lines || []).slice(-MAX_LINES);
+    lcRerender();
   }
 
   function enterLogs() {
@@ -1822,9 +1973,10 @@
   }
 
   // 全黑帧检测：把图缩小到 32x32 取平均亮度，接近 0 时提示（部分 TV 固件 screencap 只能截到黑帧）
-  function checkBlackFrame(url) {
+  function checkBlackFrame(url, seq) {
     const probe = new Image();
     probe.onload = () => {
+      if (seq != null && seq !== S.shot.seq) return;
       const c = document.createElement('canvas');
       c.width = 32;
       c.height = 32;
@@ -1842,6 +1994,7 @@
   async function refreshShot() {
     const { serial } = S.shot;
     if (!serial) return;
+    const seq = ++S.shot.seq;
     const img = $('#shotImg');
     const loading = $('#shotLoading');
     const first = !S.shot.lastUrl;
@@ -1849,8 +2002,11 @@
       loading.textContent = '加载中…';
       loading.classList.remove('hidden');
     }
+    // 自动刷新间隔比截图慢时会有多个请求并发，只让最后一次落地
+    const stale = () => seq !== S.shot.seq || S.shot.serial !== serial;
     try {
       const r = await apiFetch(`/api/screenshot/${encodeURIComponent(serial)}?t=${Date.now()}`);
+      if (stale()) return;
       if (!r.ok) {
         let msg = `HTTP ${r.status}`;
         try {
@@ -1863,6 +2019,11 @@
         throw new Error(msg);
       }
       const blobUrl = URL.createObjectURL(await r.blob());
+      // blob 读取期间可能又发起了新截图 / 已经关闭窗口：丢弃这张过期图
+      if (stale()) {
+        URL.revokeObjectURL(blobUrl);
+        return;
+      }
       if (S.shot.lastUrl) URL.revokeObjectURL(S.shot.lastUrl);
       S.shot.lastUrl = blobUrl;
       img.classList.remove('hidden');
@@ -1871,8 +2032,9 @@
       $('#shotError').classList.add('hidden');
       loading.classList.add('hidden');
       $('#shotDownload').disabled = false;
-      checkBlackFrame(blobUrl);
+      checkBlackFrame(blobUrl, seq);
     } catch (err) {
+      if (stale()) return;
       // 失败不覆盖上一张成功图：只提示具体原因
       loading.classList.add('hidden');
       $('#shotDownload').disabled = !S.shot.lastUrl;
@@ -1903,6 +2065,7 @@
   function openShot() {
     const dev = selectedDev();
     if (!dev) return;
+    S.shot.seq++; // 作废仍在飞行中的旧截图请求
     S.shot.serial = dev.serial;
     if (S.shot.lastUrl) {
       URL.revokeObjectURL(S.shot.lastUrl);
@@ -1913,6 +2076,7 @@
     $('#shotAuto').checked = true;
     $('#shotError').classList.add('hidden');
     $('#shotText').classList.add('hidden');
+    $('#shotWrap').classList.remove('text-mode');
     const img = $('#shotImg');
     img.classList.remove('hidden');
     img.removeAttribute('src');
@@ -1925,6 +2089,7 @@
 
   function closeShot() {
     S.shot.serial = null;
+    S.shot.seq++; // 关闭后落地/报错的过期请求一律忽略
     stopShotAuto();
     if (S.shot.lastUrl) {
       URL.revokeObjectURL(S.shot.lastUrl);
@@ -2425,7 +2590,7 @@
       const dev = selectedDev();
       if (!dev) return;
       const a = document.createElement('a');
-      a.href = `/api/apps/${encodeURIComponent(dev.serial)}/apk?pkg=${encodeURIComponent(pkg)}`;
+      a.href = withToken(`/api/apps/${encodeURIComponent(dev.serial)}/apk?pkg=${encodeURIComponent(pkg)}`);
       a.click();
     } else appAction(pkg, act, btn);
   });
@@ -2522,6 +2687,7 @@
   $('#lcPause').addEventListener('click', () => {
     S.logs.paused = !S.logs.paused;
     $('#lcPause').textContent = S.logs.paused ? '继续' : '暂停';
+    if (!S.logs.paused) lcRerender();
   });
   $('#lcDownload').addEventListener('click', () => {
     if (!S.logs.lines.length) return toast('暂无日志');
@@ -2549,6 +2715,8 @@
 
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
+    // 确认弹窗有自己的 Esc 处理，这里不要再顺手关掉下层视图
+    if (!$('#confirmModal').classList.contains('hidden')) return;
     if (!$('#shotModal').classList.contains('hidden')) closeShot();
     else if (S.add.open) closeAdd();
   });
@@ -2591,18 +2759,102 @@
   wallSortEl.value = S.wall.sort;
   wallSortEl.addEventListener('change', (e) => {
     S.wall.sort = e.target.value;
-    localStorage.setItem('adbmon.wallsort', S.wall.sort);
+    lsSet('adbmon.wallsort', S.wall.sort);
     if (wallVisible()) renderWall(S.snap);
   });
 
-  // 快捷键：W 切换总览墙（输入框内不拦截）
+  // 快捷键：W 切换总览墙（输入框内/任何弹窗打开时不拦截）
   document.addEventListener('keydown', (e) => {
     if (e.key.toLowerCase() !== 'w' || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
-    if (e.target instanceof Element && e.target.closest('input, textarea, select, [contenteditable="true"]')) return;
-    if (S.add.open || !$('#shotModal').classList.contains('hidden')) return;
+    if (isTypingTarget(e.target) || anyOverlayOpen()) return;
     e.preventDefault();
     setWall(!S.wall.active);
   });
+
+  const SHORTCUT_TABS = { 1: 'overview', 2: 'apps', 3: 'files', 4: 'logs' };
+
+  function isTypingTarget(el) {
+    return el instanceof Element && Boolean(el.closest('input, textarea, select, [contenteditable="true"]'));
+  }
+
+  function anyOverlayOpen() {
+    return (
+      !$('#shotModal').classList.contains('hidden') ||
+      !$('#fsEditModal').classList.contains('hidden') ||
+      !$('#tokenModal').classList.contains('hidden') ||
+      !$('#confirmModal').classList.contains('hidden') ||
+      S.add.open
+    );
+  }
+
+  let refreshBusy = false;
+  async function shortcutRefresh() {
+    if (refreshBusy) return;
+    refreshBusy = true;
+    try {
+      const snap = await postJSON('/api/scan');
+      if (snap.devices) {
+        onSnapshot(snap);
+        toast(`已刷新：${snap.devices.length} 台设备`);
+      }
+    } catch (err) {
+      toast(`刷新失败：${err.message}`);
+    } finally {
+      refreshBusy = false;
+    }
+  }
+
+  function focusSearch() {
+    const target = S.tab === 'apps' ? $('#appSearch') : S.tab === 'files' ? $('#fsPathInput') : S.tab === 'logs' ? $('#lcFilter') : null;
+    if (!target) {
+      toast('当前页面没有搜索框（应用 / 文件 / 日志页可用）');
+      return;
+    }
+    target.focus();
+    if (target.select) target.select();
+  }
+
+  function onShortcut(e) {
+    if (e.key === 'Escape') {
+      if (!$('#confirmModal').classList.contains('hidden')) return; // 交给确认弹窗自己处理
+      if (!$('#fsEditModal').classList.contains('hidden')) {
+        e.preventDefault();
+        closeFsEdit();
+      }
+      return;
+    }
+    if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    if (isTypingTarget(e.target) || anyOverlayOpen()) return;
+    const tab = SHORTCUT_TABS[e.key];
+    if (tab) {
+      e.preventDefault();
+      if (!S.selected) toast('先选择一台设备');
+      else if (S.wall.active) toast('总览墙模式下没有标签页');
+      else setTab(tab);
+      return;
+    }
+    if (e.key === 'r' || e.key === 'R') {
+      e.preventDefault();
+      if (readonly()) {
+        // /api/scan 是 POST，只读模式下改为取当前快照
+        toast('只读模式：已获取当前快照');
+        getJSON('/api/devices')
+          .then((snap) => snap.devices && onSnapshot(snap))
+          .catch((err) => toast(`刷新失败：${err.message}`));
+      } else {
+        shortcutRefresh();
+      }
+      return;
+    }
+    if (e.key === '/') {
+      e.preventDefault();
+      if (S.wall.active) {
+        toast('总览墙没有搜索框，按 W 返回设备视图');
+        return;
+      }
+      focusSearch();
+    }
+  }
 
   setConn(false, '连接中…');
   S.add.hosts = loadRecentHosts();
@@ -2622,6 +2874,28 @@
   updateNotifyBtn();
   $('#tokenForm').addEventListener('submit', submitToken);
 
+  // 主题：应用记忆值（内联脚本已先设好 data-theme，这里补按钮状态与系统监听）
+  const themeMq = window.matchMedia ? matchMedia('(prefers-color-scheme: light)') : null;
+  if (themeMq) {
+    const onScheme = () => {
+      if (themeMode() === 'auto') applyTheme('auto', { silent: true });
+    };
+    if (themeMq.addEventListener) themeMq.addEventListener('change', onScheme);
+    else if (themeMq.addListener) themeMq.addListener(onScheme);
+  }
+  $('#themeBtn').addEventListener('click', () => {
+    applyTheme({ auto: 'dark', dark: 'light', light: 'auto' }[themeMode()] || 'auto');
+  });
+  applyTheme(themeMode(), { silent: true });
+
+  // PWA：注册 service worker（只缓存静态壳，失败不影响使用）
+  if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
+  }
+
+  // 快捷键（输入框聚焦或弹窗打开时不误触发）
+  document.addEventListener('keydown', onShortcut);
+
   /**
    * 启动前读一次安全状态：需要令牌且本地没有（也没有 cookie 兜底）时先弹输入框，
    * 不弹就直接连 WS。
@@ -2636,9 +2910,13 @@
     applySecurity();
     if (!S.security.auth || authToken) return true;
     try {
-      if ((await fetch('/api/devices')).ok) return true; // 之前 ?token= 下发的 cookie 还有效
+      const r = await fetch('/api/devices');
+      if (r.ok) return true; // 之前 ?token= 下发的 cookie 还有效
+      if (r.status !== 401) return true; // 500/502 之类不是令牌问题，先连上再说
     } catch {
-      /* 忽略 */
+      // 网络错误：服务端可能临时不可达，不能误弹令牌框
+      toast('无法获取鉴权状态，稍后会自动重连');
+      return true;
     }
     showTokenModal('');
     return false;

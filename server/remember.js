@@ -50,10 +50,11 @@ function remove(serial) {
 
 /**
  * 重连记住的无线设备（服务启动 / adb 重启后用）。
- * 部分设备的第一次 connect 会报 No route to host，所以分三轮、逐步拉长间隔重试。
+ * 部分设备的第一次 connect 会报 No route to host，所以分两轮、间隔 1.5 秒重试；
+ * 每个地址超时 4 秒，保证一次重连的总耗时（最坏 2×4+1.5≈9.5 秒）不会明显拖慢启动。
  * 返回重连失败的地址列表。
  */
-async function reconnect(adb, { attempts = [0, 800, 3000] } = {}) {
+async function reconnect(adb, { attempts = [0, 1500] } = {}) {
   const pending = new Set(list());
   if (!pending.size) return [];
   for (const wait of attempts) {
@@ -61,7 +62,7 @@ async function reconnect(adb, { attempts = [0, 800, 3000] } = {}) {
     await Promise.all(
       [...pending].map(async (target) => {
         try {
-          const out = await adb.text(['connect', target], { timeout: 8000 });
+          const out = await adb.text(['connect', target], { timeout: 4000 });
           if (/connected/i.test(out)) pending.delete(target);
         } catch {
           /* 留到下一次尝试 */

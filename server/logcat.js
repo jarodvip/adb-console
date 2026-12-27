@@ -5,6 +5,18 @@ const { spawn } = require('node:child_process');
 const FLUSH_MS = 250;
 const BUFFER_MAX = 800;
 const PENDING_MAX = 4000;
+/** 慢客户端（积压超过 1MB）直接丢弃本批日志，避免服务端内存被拖垮 */
+const SEND_BUFFER_MAX = 1024 * 1024;
+
+function send(ws, payload) {
+  if (!ws || ws.readyState !== 1) return;
+  if (ws.bufferedAmount > SEND_BUFFER_MAX) return;
+  try {
+    ws.send(payload);
+  } catch {
+    /* 连接异常由 WS 层清理 */
+  }
+}
 
 /**
  * 每台设备最多一个 logcat 子进程，只在该设备有订阅者时存活。
@@ -42,12 +54,24 @@ class Logcat {
       const msg = String(chunk).trim();
       if (msg) s.pending.push(`[adb] ${msg}`);
     });
+    // spawn 失败（adb 被移动、资源耗尽）时 'close' 不会来，必须自己清理并告知订阅者
+    child.on('error', (err) => {
+      clearInterval(s.flushTimer);
+      if (this.streams.get(serial) === s) this.streams.delete(serial);
+      const message = err && err.message ? err.message : String(err);
+      const payload = JSON.stringify({ type: 'logcat:status', serial, running: false, error: message });
+      for (const ws of s.subs) send(ws, payload);
+    });
     child.on('close', () => {
       clearInterval(s.flushTimer);
-      this.flush(s);
-      this.streams.delete(serial);
-      const payload = JSON.stringify({ type: 'logcat:status', serial, running: false });
-      for (const ws of s.subs) if (ws.readyState === 1) ws.send(payload);
+      // 只有“当前流还是自己”时才清 Map：stop→start 之间旧进程的 close 是异步到达的，
+      // 无脑 delete 会把刚落位的新流从 Map 里删掉，留下孤儿进程和常驻定时器。
+      if (this.streams.get(serial) === s) {
+        this.streams.delete(serial);
+        this.flush(s);
+        const payload = JSON.stringify({ type: 'logcat:status', serial, running: false });
+        for (const ws of s.subs) send(ws, payload);
+      }
     });
 
     this.streams.set(serial, s);
@@ -58,7 +82,7 @@ class Logcat {
     if (!s.pending.length) return;
     const lines = s.pending.splice(0, s.pending.length).slice(-400);
     const payload = JSON.stringify({ type: 'logcat:lines', serial: s.serial, lines });
-    for (const ws of s.subs) if (ws.readyState === 1) ws.send(payload);
+    for (const ws of s.subs) send(ws, payload);
   }
 
   /** 订阅设备日志，返回最近的回溯行 */

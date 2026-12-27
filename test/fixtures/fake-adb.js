@@ -401,9 +401,17 @@ function main() {
   const [cmd, ...rest] = argv;
 
   switch (cmd) {
-    case 'devices':
+    case 'devices': {
+      // FAKE_DEVICES_FAIL_FILE 存在时模拟 `adb devices` 整体失败（adb 宿主挂掉 / 端口被占）
+      const failFile = process.env.FAKE_DEVICES_FAIL_FILE || '';
+      if (failFile && fs.existsSync(failFile)) {
+        process.stderr.write('error: cannot connect to adb server\n');
+        process.exitCode = 1;
+        break;
+      }
       process.stdout.write(devicesOut());
       break;
+    }
     case 'connect':
       process.stdout.write(`connected to ${rest[0]}\n`);
       break;

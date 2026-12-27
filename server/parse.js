@@ -18,6 +18,19 @@ function splitSections(out) {
 }
 
 /** 解析 `adb devices -l` */
+/** adb devices 认识的连接状态；其余按无效行跳过，避免把残留输出当成设备 */
+const DEVICE_STATES = new Set([
+  'device',
+  'offline',
+  'unauthorized',
+  'authorizing',
+  'connecting',
+  'recovery',
+  'sideload',
+  'bootloader',
+  'unknown',
+]);
+
 function parseDevices(out) {
   const devices = [];
   for (const raw of String(out).split('\n')) {
@@ -26,6 +39,7 @@ function parseDevices(out) {
     const parts = line.split(/\s+/);
     if (parts.length < 2) continue;
     const [serial, state, ...rest] = parts;
+    if (!DEVICE_STATES.has(state)) continue;
     const info = {};
     for (const token of rest) {
       const idx = token.indexOf(':');
@@ -275,8 +289,14 @@ function parseWmSize(lines) {
 }
 
 function parseWmDensity(lines) {
+  // `wm density` 通常输出多行，用户手动改过的 Override 才是当前生效值；
+  // 之前取第一个匹配（往往是 Physical），导致界面显示的分辨率/密度与设备实际不符。
   for (const raw of lines) {
-    const m = /density:\s*(\d+)/.exec(raw);
+    const m = /Override density:\s*(\d+)/i.exec(raw);
+    if (m) return m[1];
+  }
+  for (const raw of lines) {
+    const m = /density:\s*(\d+)/i.exec(raw);
     if (m) return m[1];
   }
   return '';

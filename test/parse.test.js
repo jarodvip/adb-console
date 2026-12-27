@@ -190,7 +190,18 @@ test('parseWmSize 优先取 Override', () => {
 
 test('parseWmDensity', () => {
   assert.equal(P.parseWmDensity(['Physical density: 320']), '320');
-  assert.equal(P.parseWmDensity(['Physical density: 320', 'Override density: 240']), '320');
+  assert.equal(P.parseWmDensity(['Physical density: 320', 'Override density: 240']), '240');
+});
+
+test('parseDevices 跳过无法识别的状态行', () => {
+  const out = [
+    'List of devices attached',
+    '????????????\tno permissions (user in plugdev group; are your udev rules wrong?)',
+    'garbage line without state',
+    'emulator-5554\tdevice',
+  ];
+  const devices = P.parseDevices(out.join('\n'));
+  assert.deepEqual(devices.map((d) => d.serial), ['emulator-5554']);
 });
 
 test('parseLs 解析目录列表', () => {

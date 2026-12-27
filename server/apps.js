@@ -69,7 +69,8 @@ const ACTIONS = {
 
 async function runAction(serial, action, rawPkg) {
   const pkg = assertPkg(rawPkg);
-  const fn = ACTIONS[action];
+  // 只认 ACTIONS 自身的键，避免 'toString' / '__proto__' 之类命中原型链
+  const fn = Object.prototype.hasOwnProperty.call(ACTIONS, action) ? ACTIONS[action] : null;
   if (!fn) {
     const err = new Error(`不支持的操作: ${action}`);
     err.status = 400;
@@ -158,7 +159,8 @@ async function install(serial, filePath, { replace = true, downgrade = false, te
   const detail = out.trim();
   const result = { ok, message: describeInstall(out, ok), detail, code: ok ? '' : installFailureCode(out) };
   if (name) result.file = name;
-  if (err && /timed out/i.test(String(err.message || ''))) {
+  // execFile 超时后会杀掉子进程：此时 err.killed / err.signal 才是可靠信号，message 里没有 'timed out'
+  if (err && (err.killed || err.signal === 'SIGTERM')) {
     result.ok = false;
     result.message = '安装超时（设备端可能仍在处理，稍后刷新应用列表确认）';
   }

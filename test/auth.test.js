@@ -48,7 +48,7 @@ test('hasValidToken：未配置 token 一律放行；配置后严格比对', () 
 });
 
 test('cookie 头与只读方法判定', () => {
-  assert.match(auth.cookieHeader('a b'), /^adbmon_token=a%20b; Path=\/; Max-Age=\d+; SameSite=Lax$/);
+  assert.match(auth.cookieHeader('a b'), /^adbmon_token=a%20b; Path=\/; Max-Age=\d+; HttpOnly; SameSite=Lax$/);
   assert.match(auth.clearCookieHeader(), /Max-Age=0/);
   assert.equal(auth.isReadOnlyMethod('GET'), true);
   assert.equal(auth.isReadOnlyMethod('HEAD'), true);

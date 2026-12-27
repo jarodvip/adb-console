@@ -18,7 +18,11 @@ const auth = require('./auth');
 
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || '127.0.0.1';
-const MAX_UPLOAD = Number(process.env.MAX_UPLOAD || 4 * 1024 ** 3);
+/** 上传上限：非法配置回退 4GB（否则 Number('4G')=NaN 会让所有上传被拒且提示 NaNGB） */
+const MAX_UPLOAD = (() => {
+  const n = Number(process.env.MAX_UPLOAD || process.env.ADBMON_MAX_UPLOAD);
+  return Number.isFinite(n) && n > 0 ? n : 4 * 1024 ** 3;
+})();
 const AUTH_TOKEN = auth.tokenOf();
 const READONLY = auth.isReadonly();
 const { firstLine } = adb;
@@ -31,6 +35,10 @@ app.disable('x-powered-by');
 app.use((req, res, next) => {
   res.set('X-Content-Type-Options', 'nosniff');
   next();
+});
+// manifest 用正确的 MIME（静态目录默认会把 .json 当 application/json）
+app.get('/manifest.json', (req, res) => {
+  res.type('application/manifest+json').sendFile(path.join(__dirname, '..', 'public', 'manifest.json'));
 });
 // 静态壳不参与鉴权：令牌输入框要靠它加载；设备数据全部走 /api 与 /ws
 app.use(express.static(path.join(__dirname, '..', 'public')));
@@ -59,7 +67,8 @@ if (READONLY) {
   });
 }
 
-app.use(express.json({ limit: '512kb' }));
+// 1MB 而不是 512KB：在线编辑 256KB 文本经 JSON 转义（换行/引号翻倍）后可能超 512KB
+app.use(express.json({ limit: '1mb' }));
 
 const STARTED_AT = Date.now();
 
@@ -229,7 +238,7 @@ app.post('/api/devices/:serial/power', async (req, res) => {
   const dev = getDevice(req, res);
   if (!dev) return;
   const action = String(req.body?.action || '');
-  const preset = POWER_ACTIONS[action];
+  const preset = Object.prototype.hasOwnProperty.call(POWER_ACTIONS, action) ? POWER_ACTIONS[action] : null;
   if (!preset) return res.status(400).json({ ok: false, message: '未知电源操作' });
   try {
     await adb.text(['-s', dev.serial, ...preset.args], { timeout: 15000 });
@@ -354,7 +363,11 @@ app.get('/api/fs/:serial/download', async (req, res) => {
   if (!dev) return;
   const target = String(req.query.path || '');
   if (!target.startsWith('/')) return res.status(400).json({ ok: false, message: '需要绝对路径' });
-  await deviceFiles.streamTo(dev.serial, target, res, target);
+  try {
+    await deviceFiles.streamTo(dev.serial, target, res, target);
+  } catch (err) {
+    if (!res.headersSent) fail(res, err);
+  }
 });
 
 /**
@@ -387,9 +400,12 @@ function receiveBody(req, res, limit = MAX_UPLOAD) {
     req.on('data', (chunk) => {
       received += chunk.length;
       if (received <= limit || done) return;
+      // 先停止接收并正常回 413，等响应发完再断开；直接 destroy 会让客户端只看到 ECONNRESET
       req.unpipe(ws);
-      req.destroy();
+      req.pause();
       end(reject, tooBig());
+      res.once('finish', () => req.destroy());
+      res.once('close', () => req.destroy());
     });
     req.on('aborted', abort);
     req.on('error', abort);
@@ -475,8 +491,33 @@ app.post('/api/fs/:serial/zip', async (req, res) => {
     const body = req.body || {};
     await deviceFiles.zipAll(dev.serial, Array.isArray(body.paths) ? body.paths : [], res);
   } catch (err) {
-    fail(res, err);
+    // 流式输出已经开始后，不能再改发错误 JSON，只能中断连接
+    if (!res.headersSent) fail(res, err);
+    else res.destroy();
   }
+});
+
+/* ---------------- 统一错误出口 ---------------- */
+
+app.use('/api', (req, res) => {
+  res.status(404).json({ ok: false, code: 'not_found', message: '接口不存在' });
+});
+
+/**
+ * 所有未处理异常（非法 JSON、请求体超限、同步抛错等）都在这里收口：
+ * 回 JSON 而不是带堆栈与绝对路径的 HTML。
+ */
+app.use((err, req, res, next) => { // eslint-disable-line no-unused-vars
+  if (res.headersSent) return next(err);
+  const tooLarge = err.type === 'entity.too.large' || err.status === 413;
+  const badJson = err.type === 'entity.parse.failed';
+  const status = tooLarge ? 413 : badJson ? 400 : Number(err.status || err.statusCode) || 500;
+  if (status >= 500) console.error('未处理的请求错误:', err && (err.stack || err.message || err));
+  const message = tooLarge ? '请求体超过上限' : badJson ? '请求体不是合法 JSON' : status >= 500 ? '服务器内部错误' : err.message || '请求无效';
+  if (String(req.path || '').startsWith('/api/')) {
+    return res.status(status).json({ ok: false, code: tooLarge ? 'too_large' : badJson ? 'bad_json' : 'error', message });
+  }
+  res.status(status).type('text/plain; charset=utf-8').send(message);
 });
 
 /* ---------------- WebSocket ---------------- */
@@ -492,11 +533,23 @@ const wss = new WebSocketServer({
   },
 });
 
+/**
+ * 发 WS 消息的统一出口：检查连接状态与发送缓冲。
+ * 慢客户端（积压超过 4MB）直接丢这一帧——快照/日志都是持续推送的，下一次自然补上。
+ */
+function safeSend(ws, data) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  if (ws.bufferedAmount > 4 * 1024 * 1024) return;
+  try {
+    ws.send(typeof data === 'string' ? data : JSON.stringify(data));
+  } catch {
+    /* 连接异常由 error/close 监听器清理 */
+  }
+}
+
 function broadcast(obj) {
   const data = JSON.stringify(obj);
-  for (const client of wss.clients) {
-    if (client.readyState === WebSocket.OPEN) client.send(data);
-  }
+  for (const client of wss.clients) safeSend(client, data);
 }
 
 monitor.on('snapshot', (snap) => {
@@ -508,8 +561,21 @@ monitor.on('recover', (evt) => {
   broadcast({ type: 'recover', ts: Date.now(), ...evt });
 });
 
+wss.on('error', () => {});
+
 wss.on('connection', (ws) => {
-  ws.send(JSON.stringify(monitor.snapshot()));
+  // 必须挂 error 监听：ws 在协议错误/发送到已关闭连接时 emit 'error'，
+  // 没有监听器就是未捕获异常，一个畸形帧即可打崩整个进程。
+  // 收到错误后顺手终止这条连接：协议违规的 socket 不应继续占用资源。
+  ws.on('error', () => {
+    try {
+      ws.terminate();
+    } catch {
+      /* 连接已关闭 */
+    }
+  });
+  // 连接层兜底：subprotocol/帧解析异常等不会再有 message，直接回收
+  safeSend(ws, monitor.snapshot());
   ws.on('message', (raw) => {
     let msg;
     try {
@@ -521,11 +587,11 @@ wss.on('connection', (ws) => {
     if (msg.type === 'logcat:start' && typeof msg.serial === 'string') {
       const dev = monitor.devices.get(msg.serial);
       if (!dev) {
-        ws.send(JSON.stringify({ type: 'logcat:status', serial: msg.serial, running: false }));
+        safeSend(ws, { type: 'logcat:status', serial: msg.serial, running: false });
       } else {
         const backlog = logcat.subscribe(ws, msg.serial);
-        ws.send(JSON.stringify({ type: 'logcat:status', serial: msg.serial, running: true }));
-        if (backlog.length) ws.send(JSON.stringify({ type: 'logcat:backlog', serial: msg.serial, lines: backlog }));
+        safeSend(ws, { type: 'logcat:status', serial: msg.serial, running: true });
+        if (backlog.length) safeSend(ws, { type: 'logcat:backlog', serial: msg.serial, lines: backlog });
       }
     } else if (msg.type === 'logcat:stop' && typeof msg.serial === 'string') {
       logcat.unsubscribe(ws, msg.serial);

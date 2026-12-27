@@ -5,10 +5,11 @@ const adb = require('./adb');
 const P = require('./parse');
 const alertsLib = require('./alerts');
 const remember = require('./remember');
-const { Recoverer } = require('./recover');
+const { Recoverer, isWireless } = require('./recover');
 
 const POLL_MS = Number(process.env.POLL_MS || 3000);
 const INFO_TTL = 10 * 60 * 1000; // 设备属性 10 分钟刷新一次
+const MISSING_RECONNECT_MS = 30 * 1000; // 无线设备从列表消失后，最多每 30 秒尝试重连一次
 
 const { firstLine } = adb;
 
@@ -48,7 +49,8 @@ class Monitor extends EventEmitter {
     this.thresholds = alertsLib.loadThresholds();
     this.recoverer = new Recoverer();
     this._timer = null;
-    this._running = false;
+    this._inflight = null;
+    this._missingAt = new Map();
   }
 
   start() {
@@ -62,63 +64,96 @@ class Monitor extends EventEmitter {
     this._timer = null;
   }
 
-  async tick() {
-    if (this._running) return;
-    this._running = true;
+  /** 单飞：同一时刻只跑一轮轮询；/api/scan 可以直接 await 正在跑的那一轮 */
+  tick() {
+    if (this._inflight) return this._inflight;
+    this._inflight = this.tickOnce().finally(() => {
+      this._inflight = null;
+    });
+    return this._inflight;
+  }
+
+  async tickOnce() {
+    this.tickNo++;
+    let listed = null;
     try {
-      this.tickNo++;
-      let listed = null;
-      try {
-        listed = P.parseDevices(await adb.text(['devices', '-l']));
-        this.adbError = null;
-      } catch (err) {
-        this.adbError = firstLine(err);
+      listed = P.parseDevices(await adb.text(['devices', '-l']));
+      this.adbError = null;
+    } catch (err) {
+      this.adbError = firstLine(err);
+    }
+
+    if (listed) {
+      const seen = new Set();
+      for (const item of listed) {
+        seen.add(item.serial);
+        this._missingAt.delete(item.serial); // 重新出现在列表里，清掉节流记录
+        let dev = this.devices.get(item.serial);
+        if (!dev) {
+          const quick = item.info || {};
+          dev = {
+            serial: item.serial,
+            state: item.state,
+            info: {
+              model: quick.model ? quick.model.replace(/_/g, ' ') : '',
+              product: quick.product || '',
+              device: quick.device || '',
+              brand: '',
+              android: '',
+              sdk: '',
+              build: '',
+              ip: '',
+              resolution: '',
+              density: '',
+            },
+            infoAt: 0,
+            metrics: {},
+            prev: {},
+            error: null,
+          };
+          this.devices.set(item.serial, dev);
+        }
+        dev.state = item.state;
+        if (dev.error && dev.error.startsWith('adb 异常：')) dev.error = null;
+      }
+      for (const serial of [...this.devices.keys()]) {
+        if (seen.has(serial)) continue;
+        this.devices.delete(serial);
+        this.maybeReconnectMissing(serial);
       }
 
-      if (listed) {
-        const seen = new Set();
-        for (const item of listed) {
-          seen.add(item.serial);
-          let dev = this.devices.get(item.serial);
-          if (!dev) {
-            const quick = item.info || {};
-            dev = {
-              serial: item.serial,
-              state: item.state,
-              info: {
-                model: quick.model ? quick.model.replace(/_/g, ' ') : '',
-                product: quick.product || '',
-                device: quick.device || '',
-                brand: '',
-                android: '',
-                sdk: '',
-                build: '',
-                ip: '',
-                resolution: '',
-                density: '',
-              },
-              infoAt: 0,
-              metrics: {},
-              prev: {},
-              error: null,
-            };
-            this.devices.set(item.serial, dev);
-          }
-          dev.state = item.state;
-        }
-        for (const serial of [...this.devices.keys()]) {
-          if (!seen.has(serial)) this.devices.delete(serial);
-        }
-
-        const targets = [...this.devices.values()].filter((d) => d.state === 'device');
-        const actions = await Promise.all(targets.map((d) => this.collect(d)));
-        const pending = targets.map((d, i) => ({ dev: d, action: actions[i] })).filter((p) => p.action);
-        if (pending.length) await this.recoverAll(pending);
+      const targets = [...this.devices.values()].filter((d) => d.state === 'device');
+      const actions = await Promise.all(targets.map((d) => this.collect(d)));
+      const pending = targets.map((d, i) => ({ dev: d, action: actions[i] })).filter((p) => p.action);
+      if (pending.length) await this.recoverAll(pending);
+    } else {
+      // `adb devices` 本身失败：不能把旧数据当作实时状态继续展示
+      for (const dev of this.devices.values()) {
+        dev.state = 'unknown';
+        dev.error = `adb 异常：${this.adbError}`;
       }
-    } finally {
-      this._running = false;
     }
     this.emit('snapshot', this.snapshot());
+  }
+
+  /**
+   * 已记住的无线设备从 adb devices 里消失时，后台节流重连一次。
+   * 故意不 await：tick 不能被 6 秒级的 connect 拖慢；也绝不注册成常驻轮询。
+   */
+  maybeReconnectMissing(serial) {
+    if (!isWireless(serial)) return;
+    if (!remember.list().includes(serial)) return;
+    const last = this._missingAt.get(serial) || 0;
+    if (Date.now() - last < MISSING_RECONNECT_MS) return;
+    this._missingAt.set(serial, Date.now());
+    adb
+      .text(['connect', serial], { timeout: 6000 })
+      .then((out) => {
+        if (/connected/i.test(out)) {
+          this.emit('recover', { action: 'reconnect', serial, message: `无线设备 ${serial} 掉线，已自动重连` });
+        }
+      })
+      .catch(() => {});
   }
 
   async collect(dev) {

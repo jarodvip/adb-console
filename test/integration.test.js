@@ -639,12 +639,14 @@ describe('截图接口（在线 / 离线）', () => {
   let base;
   let tmp;
   let dropFile;
+  let failFile;
   let log = '';
 
   before(async () => {
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'adbmon-shot-'));
     dropFile = path.join(tmp, 'drop.txt');
     fs.writeFileSync(dropFile, '');
+    failFile = path.join(tmp, 'devices-fail.txt');
     const port = await freePort();
     base = `http://127.0.0.1:${port}`;
     proc = spawn(process.execPath, ['server/index.js'], {
@@ -657,6 +659,7 @@ describe('截图接口（在线 / 离线）', () => {
         FAKE_FS_ROOT: path.join(tmp, 'fs'),
         FAKE_SERIAL: 'FAKE123',
         FAKE_DROP_FILE: dropFile,
+        FAKE_DEVICES_FAIL_FILE: failFile,
         PORT: String(port),
         HOST: '127.0.0.1',
         POLL_MS: '200',
@@ -688,6 +691,137 @@ describe('截图接口（在线 / 离线）', () => {
       await until(() => proc.exitCode != null || proc.signalCode != null, 5000, 50).catch(() => proc.kill('SIGKILL'));
     }
     fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it('adb devices 本身失败时设备标记为未知，而不是继续展示旧数据', async () => {
+    fs.writeFileSync(failFile, '1');
+    const unknown = await until(async () => {
+      try {
+        const { body } = await getJSON(`${base}/api/devices`);
+        const d = body.devices && body.devices.find((x) => x.serial === 'FAKE123');
+        return d && d.state === 'unknown' ? d : null;
+      } catch {
+        return null;
+      }
+    }, 15000, 100);
+    assert.match(unknown.error, /adb 异常/);
+    assert.equal((await getJSON(`${base}/api/health`)).body.ok, true);
+
+    // 恢复后状态自动回到 device，且旧的“adb 异常”提示被清掉
+    fs.rmSync(failFile, { force: true });
+    const back = await until(async () => {
+      try {
+        const { body } = await getJSON(`${base}/api/devices`);
+        const d = body.devices && body.devices.find((x) => x.serial === 'FAKE123');
+        return d && d.state === 'device' && !d.error ? d : null;
+      } catch {
+        return null;
+      }
+    }, 15000, 100);
+    assert.equal(back.state, 'device');
+  });
+
+  it('下载不存在的文件返回 JSON 错误，而不是 200 空文件', async () => {
+    const r = await fetch(`${base}/api/fs/FAKE123/download?path=/sdcard/missing.txt`);
+    assert.equal(r.status, 500);
+    assert.match(r.headers.get('content-type') || '', /application\/json/);
+    const body = await r.json();
+    assert.equal(body.ok, false);
+    assert.match(body.message, /No such file|读取失败/);
+  });
+
+  it('应用操作拒绝原型链上的方法名（如 toString）', async () => {
+    const r = await postJSON(`${base}/api/apps/FAKE123/action`, { pkg: 'com.example.fake', action: 'toString' });
+    assert.equal(r.status, 400);
+    assert.equal(r.body.ok, false);
+    assert.match(r.body.message, /不支持的操作/);
+  });
+
+  it('非法 JSON 请求体返回 JSON 格式的 400', async () => {
+    const r = await fetch(`${base}/api/scan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{oops',
+    });
+    assert.equal(r.status, 400);
+    assert.match(r.headers.get('content-type') || '', /application\/json/);
+    const body = await r.json();
+    assert.equal(body.ok, false);
+    assert.equal(body.code, 'bad_json');
+  });
+
+  it('请求体超过 JSON 上限时返回 413 too_large', async () => {
+    const r = await fetch(`${base}/api/connect`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ host: 'x'.repeat(2 * 1024 * 1024) }),
+    });
+    assert.equal(r.status, 413);
+    const body = await r.json();
+    assert.equal(body.code, 'too_large');
+  });
+
+  it('未知的 /api 路径返回 JSON 404', async () => {
+    const r = await fetch(`${base}/api/does-not-exist`);
+    assert.equal(r.status, 404);
+    assert.match(r.headers.get('content-type') || '', /application\/json/);
+    assert.equal((await r.json()).code, 'not_found');
+  });
+
+  it('WS 收到畸形帧只关闭该连接，服务端继续可用', async () => {
+    // 用裸 TCP 手写握手 + 畸形帧：ws 客户端只会发合法帧，造不出协议违规
+    const port = Number(new URL(base).port);
+    const sock = net.connect(port, '127.0.0.1');
+    await new Promise((resolve, reject) => {
+      sock.once('connect', resolve);
+      sock.once('error', reject);
+    });
+    let resp = '';
+    sock.on('data', (d) => (resp += d.toString('latin1')));
+    sock.write(
+      `GET /ws HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n` +
+        'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n',
+    );
+    await until(() => resp.includes('\r\n\r\n'), 5000, 50);
+    assert.match(resp, /101/);
+
+    // 非法 opcode 0xF 且未 mask：ws 接收器会抛错，没有 error 监听的旧版本直接打崩进程
+    sock.write(Buffer.from([0x8f, 0x00]));
+    const ended = await new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(false), 4000);
+      const done = () => {
+        clearTimeout(timer);
+        resolve(true);
+      };
+      sock.once('close', done);
+      sock.once('end', done);
+    });
+    try {
+      sock.destroy();
+    } catch {
+      /* 已关闭 */
+    }
+    assert.equal(ended, true, '畸形帧后服务端应关闭该连接');
+
+    // 服务端进程还活着，新连接依然能正常收到快照
+    const health = await getJSON(`${base}/api/health`);
+    assert.equal(health.status, 200);
+
+    const ws2 = new WebSocket(base.replace('http', 'ws') + '/ws');
+    const snap = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('等待快照超时')), 5000);
+      ws2.once('message', (m) => {
+        clearTimeout(timer);
+        try {
+          resolve(JSON.parse(m.toString()));
+        } catch (err) {
+          reject(err);
+        }
+      });
+      ws2.once('error', reject);
+    });
+    ws2.close();
+    assert.equal(snap.type, 'snapshot');
   });
 
   it('在线时返回 PNG，离线时 409 并带状态文案', async () => {

@@ -68,11 +68,12 @@ function hasValidToken(req, token) {
 
 /** ?token= 认证通过后下发 cookie，后续 <img>/下载直链不用再拼 token */
 function cookieHeader(token) {
-  return `${COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; Max-Age=${COOKIE_MAX_AGE}; SameSite=Lax`;
+  // HttpOnly：令牌不被页面脚本读取，降低 XSS 时被直接窃走的风险
+  return `${COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; Max-Age=${COOKIE_MAX_AGE}; HttpOnly; SameSite=Lax`;
 }
 
 function clearCookieHeader() {
-  return `${COOKIE_NAME}=; Path=/; Max-Age=0; SameSite=Lax`;
+  return `${COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax`;
 }
 
 function isReadOnlyMethod(method) {
